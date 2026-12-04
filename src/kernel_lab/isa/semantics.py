@@ -96,6 +96,10 @@ class Machine:
       are visible in cycle ``t + 1`` with no extra drain cycles.
     - If multi-cycle writes remain in flight when the program halts or reaches
       the end of its bundles, remaining cycles drain until all writes commit.
+    - Writes commit strictly by ``issue_cycle + latency``. If an older higher-latency
+      write and a younger lower-latency write target the same word on different
+      commit cycles, both succeed and the older write lands last; if they share
+      the same commit cycle, ``ExecutionError`` is raised.
     """
 
     def __init__(
@@ -104,11 +108,9 @@ class Machine:
         program: Program,
         memory: Sequence[int],
         *,
-        validate: bool = True,
         observer: StepObserver | None = None,
     ) -> None:
-        if validate:
-            validate_program(program, config)
+        validate_program(program, config)
         self.config = config
         self.program = program
         self.observer = observer
@@ -423,8 +425,7 @@ def run_program(
     program: Program,
     memory: Sequence[int],
     *,
-    validate: bool = True,
     observer: StepObserver | None = None,
 ) -> ExecutionResult:
     """Convenience helper to instantiate Machine and run a program to completion."""
-    return Machine(config, program, memory, validate=validate, observer=observer).run()
+    return Machine(config, program, memory, observer=observer).run()

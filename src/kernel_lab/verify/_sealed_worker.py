@@ -21,8 +21,6 @@ def encode_config(config: MachineConfig) -> dict[str, Any]:
         "word_bits": config.word_bits,
         "slot_limits": {eng.value: config.limit(eng) for eng in Engine},
         "latencies": {eng.value: config.latency(eng) for eng in Engine},
-        "allow_same_bundle_read_old": config.allow_same_bundle_read_old,
-        "allow_unwritten_scratch_zero": config.allow_unwritten_scratch_zero,
         "max_cycles": config.max_cycles,
     }
 
@@ -36,8 +34,6 @@ def decode_config(raw: dict[str, Any]) -> MachineConfig:
         word_bits=int(raw["word_bits"]),
         slot_limits={Engine(k): int(v) for k, v in raw["slot_limits"].items()},
         latencies={Engine(k): int(v) for k, v in raw["latencies"].items()},
-        allow_same_bundle_read_old=bool(raw["allow_same_bundle_read_old"]),
-        allow_unwritten_scratch_zero=bool(raw["allow_unwritten_scratch_zero"]),
         max_cycles=int(raw["max_cycles"]),
     )
 
@@ -54,7 +50,7 @@ def evaluate_case(
         RuntimeAuditor(policy=audit_policy, fail_fast=True) if audit_policy is not None else None
     )
     try:
-        res = run_program(config, program, case.memory, validate=False, observer=auditor)
+        res = run_program(config, program, case.memory, observer=auditor)
     except (ExecutionError, AuditFailure) as exc:
         return {
             "name": case.name,

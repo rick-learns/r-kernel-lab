@@ -204,12 +204,45 @@ def test_pipelined_load_latency_and_drain() -> None:
             _bundle(Slot(Engine.LOAD, "const", (4, 55))),  # issued c=3, ready c=5 (drains)
         )
     )
+    facts = validate_program(prog, cfg)
     res = run_program(cfg, prog, [77])
     assert res.scratch[1] == 77
     assert res.scratch[2] == 0
     assert res.scratch[3] == 77
     assert res.scratch[4] == 55
-    assert res.cycles == 5
+    assert facts.issue_cycles == 4
+    assert facts.drain_cycles == 1
+    assert facts.static_cycles == res.cycles == 5
+
+
+def test_bundle_and_program_immutability() -> None:
+    bundle = _bundle(Slot(Engine.FLOW, "nop"))
+    prog = Program(bundles=(bundle,), metadata={"author": "test"})
+    with pytest.raises(TypeError):
+        bundle.by_engine[Engine.ALU] = ()  # type: ignore[index]
+    with pytest.raises(TypeError):
+        prog.metadata["author"] = "other"  # type: ignore[index]
+
+
+def test_out_of_order_commits_older_higher_latency_lands_last() -> None:
+    cfg = MachineConfig(
+        latencies={Engine.LOAD: 3, Engine.ALU: 1, Engine.VALU: 1, Engine.STORE: 1, Engine.FLOW: 1}
+    )
+    # Cycle 0: LOAD writes s[5]=100 (commits at cycle 3)
+    # Cycle 1: ALU writes s[5]=0 (commits at cycle 2)
+    # Cycle 2: s[5] is 0; Cycle 3: LOAD commits s[5]=100 last!
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (5, 100))),
+            _bundle(Slot(Engine.ALU, "add", (5, 0, 0))),
+            _bundle(Slot(Engine.ALU, "add", (6, 5, 0))),  # reads s[5] at c=2 -> 0
+            _bundle(Slot(Engine.ALU, "add", (7, 5, 0))),  # reads s[5] at c=3 -> 100
+        )
+    )
+    res = run_program(cfg, prog, [])
+    assert res.scratch[6] == 0
+    assert res.scratch[7] == 100
+    assert res.scratch[5] == 100
 
 
 def test_control_flow_loop_and_observer() -> None:

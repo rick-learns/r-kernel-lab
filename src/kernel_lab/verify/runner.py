@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from kernel_lab.audit import AuditPolicy
-from kernel_lab.isa import Engine, MachineConfig, Program, validate_program
+from kernel_lab.isa import MachineConfig, Program, validate_program
 from kernel_lab.verify._sealed_worker import encode_config, evaluate_case
 from kernel_lab.verify.cases import CaseKind, TestCase
 from kernel_lab.verify.scoring import CaseResult, ScoreSummary, score_results
@@ -212,11 +212,10 @@ def verify_program(
         audit_policy=audit_policy,
     )
     results = runner.run_cases(program, cases)
-    all_unit_latency = all(config.latency(eng) == 1 for eng in Engine)
     summary = score_results(
         results,
         facts,
-        strict_static_match=all_unit_latency,
+        strict_static_match=True,
         score_all_cases_for_jumps=score_all_cases_for_jumps,
     )
     return VerificationReport(

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any
 
 from kernel_lab.isa.config import Engine, MachineConfig
@@ -227,6 +228,10 @@ class Bundle:
 
     by_engine: Mapping[Engine, tuple[Slot, ...]] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        frozen = {eng: tuple(slots) for eng, slots in self.by_engine.items()}
+        object.__setattr__(self, "by_engine", MappingProxyType(frozen))
+
     @classmethod
     def from_slots(cls, slots: Sequence[Slot]) -> Bundle:
         grouped: dict[Engine, list[Slot]] = {}
@@ -275,6 +280,10 @@ class Program:
 
     bundles: tuple[Bundle, ...]
     metadata: Mapping[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "bundles", tuple(self.bundles))
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
     def __len__(self) -> int:
         return len(self.bundles)

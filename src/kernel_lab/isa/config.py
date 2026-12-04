@@ -46,9 +46,6 @@ class MachineConfig:
         word_bits: Bit width of each unsigned integer word.
         slot_limits: Maximum number of operations per engine in one bundle.
         latencies: Issue-to-commit latency in cycles per engine (>= 1).
-        allow_same_bundle_read_old: Whether reading a word written in the same
-            bundle observes its pre-bundle value (standard VLIW semantics).
-        allow_unwritten_scratch_zero: Whether scratchpad initializes to zeros.
         max_cycles: Safety cycle cap for execution with control-flow jumps.
     """
 
@@ -58,8 +55,6 @@ class MachineConfig:
     word_bits: int = 32
     slot_limits: Mapping[Engine, int] = field(default_factory=lambda: dict(DEFAULT_SLOT_LIMITS))
     latencies: Mapping[Engine, int] = field(default_factory=lambda: dict(DEFAULT_LATENCIES))
-    allow_same_bundle_read_old: bool = True
-    allow_unwritten_scratch_zero: bool = True
     max_cycles: int = 100_000
 
     def __post_init__(self) -> None:

@@ -110,7 +110,7 @@ def audit_static(
             if prev is None or vis_cycle < prev:
                 ready_cycle[addr] = vis_cycle
 
-    span = facts.static_cycles if facts.static_cycles is not None else facts.bundle_count
+    span = facts.issue_cycles if facts.issue_cycles is not None else facts.bundle_count
     idle_slots: dict[Engine, int] = {}
     for eng in Engine:
         capacity = span * config.limit(eng)

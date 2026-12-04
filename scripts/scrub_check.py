@@ -1,6 +1,8 @@
 """Repository hygiene check enforcing scrub rules against leaked paths, emails,
 thread links, blocked host/project tokens, and blocked workload constants.
 
+Note: ``--git-log`` scans commit messages across git history, not historical diffs.
+
 Usage:
     python scripts/scrub_check.py [--git-log] [root_dir]
 """

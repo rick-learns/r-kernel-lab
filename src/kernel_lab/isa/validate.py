@@ -30,6 +30,8 @@ class ProgramFacts:
     bundle_count: int
     jump_free: bool
     static_cycles: int | None
+    issue_cycles: int | None
+    drain_cycles: int
     slot_counts: dict[Engine, int]
     engine_floors: dict[Engine, int]
     peak_scratch: int
@@ -137,7 +139,8 @@ def validate_program(program: Program, config: MachineConfig) -> ProgramFacts:
     """Validate a program against config and return static summary facts."""
     bundle_count = len(program.bundles)
     jump_free = True
-    static_cycles = 0
+    issue_cycles = 0
+    max_commit_cycle = 0
     halted = False
     slot_counts: dict[Engine, int] = {eng: 0 for eng in Engine}
     peak_scratch = 0
@@ -181,9 +184,12 @@ def validate_program(program: Program, config: MachineConfig) -> ProgramFacts:
                         )
                     written_in_bundle.add(addr)
                     peak_scratch = max(peak_scratch, addr + 1)
+                spec = lookup_op(slot.engine, slot.op)
+                if not halted and (writes or (spec is not None and spec.writes_memory)):
+                    max_commit_cycle = max(max_commit_cycle, pc + config.latency(eng))
 
         if not halted:
-            static_cycles += 1
+            issue_cycles += 1
             if any(s.op == "halt" for s in bundle.for_engine(Engine.FLOW)):
                 halted = True
 
@@ -193,10 +199,15 @@ def validate_program(program: Program, config: MachineConfig) -> ProgramFacts:
         limit = config.limit(eng)
         engine_floors[eng] = 0 if count == 0 else -(-count // limit)
 
+    drain_cycles = max(0, max_commit_cycle - issue_cycles) if jump_free else 0
+    total_static = (issue_cycles + drain_cycles) if jump_free else None
+
     return ProgramFacts(
         bundle_count=bundle_count,
         jump_free=jump_free,
-        static_cycles=static_cycles if jump_free else None,
+        static_cycles=total_static,
+        issue_cycles=issue_cycles if jump_free else None,
+        drain_cycles=drain_cycles,
         slot_counts=slot_counts,
         engine_floors=engine_floors,
         peak_scratch=peak_scratch,
