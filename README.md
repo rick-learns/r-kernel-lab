@@ -8,10 +8,11 @@ and state store plus a structured multi-agent engineering lane method.
 
 The VLIW SIMD machine model in `kernel_lab.isa` (five execution engines — `alu`, `valu`,
 `load`, `store`, `flow` — with read-old bundle semantics and scratchpad memory) is modelled
-on Anthropic's published performance take-home machine, generalized with configurable vector
-width (`vlen`), scratch capacity, slot limits, and multi-cycle latencies. This repository
-contains only generic toy workloads and toolkit code; no take-home workload or solution is
-included.
+on [Anthropic's published performance take-home machine](https://github.com/anthropics/original_performance_takehome),
+generalized with configurable vector width (`vlen`), scratch capacity, slot limits, and
+multi-cycle latencies. This repository contains only generic toy workloads and toolkit code;
+no take-home workload or solution is included. This is an independent project and is not
+affiliated with or endorsed by Anthropic.
 
 ## The Method in One Page
 
