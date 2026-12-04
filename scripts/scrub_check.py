@@ -39,6 +39,8 @@ EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 ALLOWED_EMAIL_DOMAINS: frozenset[str] = frozenset(
     {"example.com", "example.org", "example.net", "example.edu"}
 )
+# Exact non-personal addresses allowed anywhere (commit co-author trailers).
+ALLOWED_EMAILS: frozenset[str] = frozenset({"noreply@anthropic.com"})
 THREAD_LINK_RE = re.compile(
     r"(?:\.t3" + r"/scratch|convers" + r"ation://|side" + r"car://|\bmcp:[0-9a-f]{8}-[0-9a-f]{4}-)",
     re.IGNORECASE,
@@ -55,6 +57,11 @@ INT_LITERAL_RE = re.compile(
 # external project names, or workload constants.
 BLOCKED_TOKEN_DIGESTS: frozenset[str] = frozenset(
     {
+        "0000000000000000",
+        "0000000000000000",
+        "0000000000000000",
+        "0000000000000000",
+        "0000000000000000",
         "0000000000000000",
         "0000000000000000",
         "0000000000000000",
@@ -116,6 +123,8 @@ def scan_text(
             )
         for match in EMAIL_RE.finditer(line):
             domain = match.group(1).lower()
+            if match.group(0).lower() in ALLOWED_EMAILS:
+                continue
             if domain not in ALLOWED_EMAIL_DOMAINS:
                 violations.append(
                     ScrubViolation(rel_path, lineno, "email", f"non-example email domain: {domain}")

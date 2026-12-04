@@ -43,6 +43,13 @@ def test_detects_non_example_emails_and_allows_rfc2606() -> None:
     assert violations[0].line == 1
 
 
+def test_allows_coauthor_noreply_but_not_other_addresses_at_that_domain() -> None:
+    domain = "anthropic" + ".com"
+    sample = f"Co-Authored-By: Bot <noreply@{domain}>\nother = 'someone@{domain}'\n"
+    violations = scrub_check.scan_text(sample, "synthetic.py")
+    assert [v.line for v in violations] == [2]
+
+
 def test_detects_thread_links() -> None:
     sample = "ref = 'convers" + "ation://1234-5678'\n"
     violations = scrub_check.scan_text(sample, "synthetic.py")
