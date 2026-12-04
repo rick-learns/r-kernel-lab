@@ -121,10 +121,11 @@ common-denominator scaling via $\text{lcm}(C_1, C_2)$) and rounded up with $\lce
 ## 5. Scratch Value-Liveness Bound & Footprint Report (`bounds.scratch.scratch_bound`)
 
 **Theorem (pre-allocation value liveness).** Treat each output word $(u, w)$ written by node
-$u$ and read by at least one strict child $v$ as a distinct live value (width $1$ for scalar,
-up to $\text{vlen}$ for vector). In any valid schedule of makespan $T \le H$ that admits a
-register allocation into $C = \text{config.scratch\_size}$ physical scratch words (without
-spilling or recomputation):
+$u$ and read by at least one strict child $v$ for which $u$ is a reaching writer (no
+intervening writer $z$ of $w$ lies on strict paths $u \to^+ z \to^+ v$) as a distinct live
+value (width $1$ for scalar, up to $\text{vlen}$ for vector). In any valid schedule of
+makespan $T \le H$ that admits a register allocation into $C = \text{config.scratch\_size}$
+physical scratch words (without spilling or recomputation):
 
 - $u$ commits by cycle $\text{latest\_commit}(u, H) = (H - 1 - q_u) + L(u)$;
 - the last consumer reads $(u, w)$ no earlier than $\text{earliest\_last\_use}(u, w) = \max_v r_v$.

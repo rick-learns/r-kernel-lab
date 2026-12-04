@@ -24,6 +24,7 @@ from kernel_lab.isa import (
     pipelined_config,
     slot_footprint,
 )
+from kernel_lab.pack import list_schedule
 
 
 def optimal_makespan_bruteforce(
@@ -519,6 +520,125 @@ def test_scratch_bound_post_allocation_reports_footprint_without_false_bound() -
     assert res.allocated_words == 3
     assert res.mandatory_live_at_horizon <= cfg.scratch_size
     assert res.bound.lower_bound == 0
+
+
+def test_scratch_bound_overwritten_word_regression() -> None:
+    # Regression for NAV's 7-op counterexample (vlen=2, scratch=4, read-old on):
+    # vbroadcast writes words {0, 1}, alu add overwrites word 1, then valu add reads {0, 1, 2, 3}.
+    # Word 1 from vbroadcast must NOT remain live past its overwrite by alu add; otherwise the
+    # scratch bound falsely reports 5 against a valid 4-cycle pack.
+    cfg = MachineConfig(
+        name="overwrite-repro",
+        vlen=2,
+        scratch_size=4,
+        slot_limits={
+            Engine.ALU: 4,
+            Engine.VALU: 2,
+            Engine.LOAD: 4,
+            Engine.STORE: 1,
+            Engine.FLOW: 1,
+        },
+    )
+    slots = [
+        Slot(Engine.LOAD, "const", (0, 10)),
+        Slot(Engine.LOAD, "const", (1, 20)),
+        Slot(Engine.LOAD, "const", (2, 30)),
+        Slot(Engine.LOAD, "const", (3, 40)),
+        Slot(Engine.VALU, "vbroadcast", (0, 1)),
+        Slot(Engine.ALU, "add", (1, 1, 1)),
+        Slot(Engine.VALU, "add", (2, 0, 2)),
+    ]
+    for allow_read_old in (True, False):
+        g = OpGraph.from_slots(slots, cfg, allow_read_old=allow_read_old)
+        sb = scratch_bound(g, cfg)
+        report = compute_all_bounds(g, cfg, include_mincut=True)
+        packed = list_schedule(g, cfg, allow_read_old=allow_read_old, append_halt=False)
+
+        assert sb.mandatory_live_at_horizon <= cfg.scratch_size
+        assert sb.bound.lower_bound == 0
+        assert report.overall_bound <= packed.total_cycles
+        if allow_read_old:
+            assert packed.total_cycles == 4
+
+
+def _random_tight_slots(rng: random.Random, n_ops: int, vlen: int, scratch_cap: int) -> list[Slot]:
+    """Generate a valid straight-line slot sequence exercising partial vector overwrites & reuse."""
+    vec_bases = list(range(0, scratch_cap - vlen + 1))
+    slots: list[Slot] = [Slot(Engine.LOAD, "const", (w, w + 1)) for w in range(scratch_cap)]
+    for _ in range(n_ops):
+        kind = rng.randrange(6)
+        if kind == 0:
+            d = rng.randrange(scratch_cap)
+            slots.append(Slot(Engine.LOAD, "const", (d, rng.randrange(16))))
+        elif kind == 1:
+            d = rng.randrange(scratch_cap)
+            a = rng.randrange(scratch_cap)
+            b = rng.randrange(scratch_cap)
+            slots.append(Slot(Engine.ALU, rng.choice(["add", "xor"]), (d, a, b)))
+        elif kind == 2:
+            d = rng.choice(vec_bases)
+            s = rng.randrange(scratch_cap)
+            slots.append(Slot(Engine.VALU, "vbroadcast", (d, s)))
+        elif kind == 3:
+            d = rng.choice(vec_bases)
+            a = rng.choice(vec_bases)
+            b = rng.choice(vec_bases)
+            slots.append(Slot(Engine.VALU, "add", (d, a, b)))
+        elif kind == 4:
+            d = rng.choice(vec_bases)
+            a = rng.choice(vec_bases)
+            b = rng.choice(vec_bases)
+            c = rng.choice(vec_bases)
+            slots.append(Slot(Engine.VALU, "madd", (d, a, b, c)))
+        else:
+            d = rng.randrange(scratch_cap)
+            a = rng.randrange(scratch_cap)
+            slots.append(Slot(Engine.FLOW, "add_imm", (d, a, 1)))
+    return slots
+
+
+@pytest.mark.parametrize("allow_read_old", [True, False])
+def test_scratch_bound_fuzz_against_packer_with_tight_scratch(allow_read_old: bool) -> None:
+    """Fuzz concrete-address programs sized to exact scratch footprint against the packer."""
+    rng = random.Random(42 if allow_read_old else 99)
+    for trial in range(120):
+        vlen = rng.choice([2, 4])
+        scratch_cap = vlen * rng.choice([2, 3])
+        n_ops = rng.randint(4, 14)
+        slots = _random_tight_slots(rng, n_ops, vlen, scratch_cap)
+        pipelined = trial % 3 == 0
+        cfg = MachineConfig(
+            name=f"fuzz-{trial}",
+            vlen=vlen,
+            scratch_size=scratch_cap,
+            slot_limits={
+                Engine.ALU: rng.randint(1, 4),
+                Engine.VALU: rng.randint(1, 2),
+                Engine.LOAD: rng.randint(1, 4),
+                Engine.STORE: 1,
+                Engine.FLOW: 1,
+            },
+            latencies={
+                Engine.ALU: 1,
+                Engine.VALU: 2 if pipelined else 1,
+                Engine.LOAD: 2 if pipelined else 1,
+                Engine.STORE: 1,
+                Engine.FLOW: 1,
+            },
+        )
+        g = OpGraph.from_slots(slots, cfg, allow_read_old=allow_read_old)
+        sb = scratch_bound(g, cfg)
+        bounds = compute_all_bounds(
+            g,
+            cfg,
+            include_mincut=False,
+            respect_flexibility=False,
+        )
+        packed = list_schedule(g, cfg, allow_read_old=allow_read_old, append_halt=False)
+
+        assert sb.mandatory_live_at_horizon <= cfg.scratch_size
+        assert sb.bound.lower_bound == 0
+        assert bounds.overall_bound <= packed.total_cycles
 
 
 def test_empty_graph_bounds_and_pipelined_config_smoke() -> None:

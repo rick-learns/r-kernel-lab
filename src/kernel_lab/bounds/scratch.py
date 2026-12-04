@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from kernel_lab.bounds.common import BoundResult
 from kernel_lab.graph import OpGraph, ScheduleWindows, compute_windows
-from kernel_lab.isa import MachineConfig, slot_footprint
+from kernel_lab.isa import MachineConfig, SlotFootprint, slot_footprint
 
 
 @dataclass(frozen=True)
@@ -15,10 +15,12 @@ class ScratchBoundResult:
 
     Theorem (value-level mandatory liveness, sound for arbitrary positive latencies):
         Treat each output word ``(u, w)`` written by node ``u`` and consumed by at least one
-        strict child ``v`` reading ``w`` as a distinct live value (1 word for a scalar output,
-        up to ``vlen`` words for a vector output). In any valid schedule of makespan ``T <= H``
-        that admits a register allocation into ``C = config.scratch_size`` physical scratch
-        words (without spilling or recomputation):
+        strict child ``v`` reading ``w`` for which ``u`` is a reaching writer (i.e. no
+        intervening writer ``z`` of ``w`` lies on strict paths ``u ->+ z ->+ v``) as a
+        distinct live value (1 word for a scalar output, up to ``vlen`` words for a vector
+        output). In any valid schedule of makespan ``T <= H`` that admits a register
+        allocation into ``C = config.scratch_size`` physical scratch words (without spilling
+        or recomputation):
         - ``u`` commits at ``t[u] + L(u) <= (H - 1 - tail[u]) + L(u) = latest_commit(u, H)``;
         - the last consumer reads ``(u, w)`` at ``>= max_{v} release[v] = earliest_last_use(u, w)``.
         Whenever ``latest_commit(u, H) <= earliest_last_use(u, w)``, the value ``(u, w)`` is
@@ -31,10 +33,11 @@ class ScratchBoundResult:
     Scope note:
         - **Pre-allocation (virtual / SSA registers, or graphs with virtual addresses >= C):**
           ``live_values(H) > C`` yields a non-trivial makespan lower bound ``T >= H + 1``.
-        - **Post-allocation (concrete addresses already in ``[0, C)`` with WAR/WAW edges):**
-          every valid schedule of the graph already uses ``<= allocated_words <= C`` words,
-          so ``lower_bound`` is ``0`` and this result serves as a footprint and live-value
-          pressure report.
+        - **Post-allocation (concrete addresses already in ``[0, C)`` with RAW/WAR/WAW edges):**
+          reaching-writer filtering guarantees consecutive definitions of the same physical
+          word have disjoint mandatory-liveness intervals at every ``H >= CP``, so
+          ``mandatory_live_at_horizon <= allocated_words <= C``, ``lower_bound == 0``, and
+          this result serves as a footprint and live-value pressure report.
     """
 
     bound: BoundResult
@@ -87,6 +90,52 @@ def _mandatory_live_peak(
     return peak, peak_cycle
 
 
+def _reaching_writer_masks(
+    graph: OpGraph,
+    footprints: list[SlotFootprint],
+) -> tuple[list[int], list[int], dict[int, int]]:
+    """Precompute bitmasks to filter overwritten definitions along strict DAG paths.
+
+    Returns ``(strict_anc_mask, reach_mask, writers_mask)`` where:
+    - ``strict_anc_mask[x]`` has bit ``a`` set iff some path ``a ->+ x`` starts with a strict
+      edge from ``a`` (guaranteeing ``t[x] >= t[a] + L(a)`` in every valid schedule);
+    - ``reach_mask[y]`` has bit ``z`` set iff ``z`` is reachable from ``y`` via >= 0 strict or
+      weak edges (including ``y`` itself);
+    - ``writers_mask[w]`` has bit ``u`` set iff node ``u`` writes scratch word ``w``.
+
+    For writer ``u`` of ``w`` and strict child ``v`` reading ``w``, let
+    ``strict_after_u = OR_{y in strict_children(u)} reach_mask[y]``. Any node ``z`` in
+    ``strict_after_u & strict_anc_mask[v] & writers_mask[w]`` writes ``w`` with
+    ``t[u] + L(u) <= t[z] < t[z] + L(z) <= t[v]``, proving ``z`` overwrites ``w`` between
+    ``u`` and ``v`` so ``u`` is not a reaching writer of ``w`` for ``v``.
+    """
+    n = len(graph)
+    strict_anc_mask = [0] * n
+    for x in graph.topo_order:
+        node = graph[x]
+        mask = 0
+        for p in node.strict_deps:
+            mask |= (1 << p) | strict_anc_mask[p]
+        for p in node.weak_deps:
+            mask |= strict_anc_mask[p]
+        strict_anc_mask[x] = mask
+
+    reach_mask = [0] * n
+    for y in reversed(graph.topo_order):
+        mask = 1 << y
+        for c in graph.all_children(y):
+            mask |= reach_mask[c]
+        reach_mask[y] = mask
+
+    writers_mask: dict[int, int] = {}
+    for node in graph.nodes:
+        bit = 1 << node.node_id
+        for w in footprints[node.node_id].writes:
+            writers_mask[w] = writers_mask.get(w, 0) | bit
+
+    return strict_anc_mask, reach_mask, writers_mask
+
+
 def scratch_bound(
     graph: OpGraph,
     config: MachineConfig,
@@ -106,23 +155,40 @@ def scratch_bound(
         if len(op_words) > max_op_words:
             max_op_words = len(op_words)
 
+    strict_anc_mask, reach_mask, writers_mask = _reaching_writer_masks(graph, footprints)
+
     # Build per-value mandatory-liveness descriptors: (tail[u] - lat[u], last_use, word_count).
-    # Each (producer u, written word w) is counted once as a distinct value.
+    # Each (producer u, written word w) is counted once as a distinct value, and a strict
+    # child v reading w extends (u, w)'s liveness only when u is a reaching writer of w for v
+    # (not overwritten by an intervening writer z of w along strict paths u ->+ z ->+ v).
     intervals: list[tuple[int, int, int]] = []
     for node in graph.nodes:
         u = node.node_id
         writes = footprints[u].writes
         if not writes:
             continue
+        strict_children = graph.strict_children(u)
+        if not strict_children:
+            continue
+        strict_after_u = 0
+        for y in strict_children:
+            strict_after_u |= reach_mask[y]
+        u_bit = 1 << u
+
         word_last_use: dict[int, int] = {}
-        for v in graph.strict_children(u):
+        for v in strict_children:
             v_reads = set(footprints[v].reads)
             rel_v = win.release[v]
+            between_u_v = strict_after_u & strict_anc_mask[v]
             for w in writes:
-                if w in v_reads:
-                    prev = word_last_use.get(w)
-                    if prev is None or rel_v > prev:
-                        word_last_use[w] = rel_v
+                if w not in v_reads:
+                    continue
+                w_writers = writers_mask[w]
+                if w_writers != u_bit and (between_u_v & w_writers):
+                    continue
+                prev = word_last_use.get(w)
+                if prev is None or rel_v > prev:
+                    word_last_use[w] = rel_v
         if not word_last_use:
             continue
         by_last_use: dict[int, int] = {}
