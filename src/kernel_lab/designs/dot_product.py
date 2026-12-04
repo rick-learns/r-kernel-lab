@@ -110,4 +110,4 @@ class DotProductDesign:
             live_regs = reduced
 
         slots.append(Slot(Engine.STORE, "store", (r_out_addr, live_regs[0])))
-        return OpGraph.from_slots(slots, config, allow_read_old=True, order_memory=False)
+        return OpGraph.from_slots(slots, config, allow_read_old=True)

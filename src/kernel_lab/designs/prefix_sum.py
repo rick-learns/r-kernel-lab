@@ -90,4 +90,4 @@ class PrefixSumDesign:
             slots.append(Slot(Engine.ALU, "add", (outs + i, outs + i - 1, vals + i)))
             slots.append(Slot(Engine.STORE, "store", (out_addr + i, outs + i)))
 
-        return OpGraph.from_slots(slots, config, allow_read_old=True, order_memory=False)
+        return OpGraph.from_slots(slots, config, allow_read_old=True)

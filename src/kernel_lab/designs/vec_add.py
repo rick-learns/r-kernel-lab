@@ -90,4 +90,4 @@ class VectorAddDesign:
             slots.append(Slot(Engine.VALU, "add", (v_out, v_a, v_b)))
             slots.append(Slot(Engine.STORE, "vstore", (r_out, v_out)))
 
-        return OpGraph.from_slots(slots, config, allow_read_old=True, order_memory=False)
+        return OpGraph.from_slots(slots, config, allow_read_old=True)

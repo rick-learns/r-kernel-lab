@@ -8,9 +8,9 @@ import pytest
 
 from kernel_lab.audit import AuditPolicy
 from kernel_lab.designs import (
+    BstDescentDesign,
     DotProductDesign,
     PrefixSumDesign,
-    TinyTreeWalkDesign,
     VectorAddDesign,
 )
 from kernel_lab.isa import Engine, MachineConfig, compact_config, default_config, pipelined_config
@@ -25,8 +25,8 @@ from kernel_lab.sandbox import KernelDesign, format_report, report_to_dict, run_
         (DotProductDesign(num_vectors=4), default_config()),
         (DotProductDesign(num_vectors=2), pipelined_config()),
         (PrefixSumDesign(length=10), default_config()),
-        (TinyTreeWalkDesign(), default_config()),
-        (TinyTreeWalkDesign(), compact_config()),
+        (BstDescentDesign(depth=3), default_config()),
+        (BstDescentDesign(depth=3), compact_config()),
     ],
 )
 def test_toy_designs_pass_full_sealed_pipeline(
