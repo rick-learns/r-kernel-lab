@@ -26,6 +26,8 @@ class StepEvent:
     scratch_writes: frozenset[int]
     mem_reads: tuple[int, ...]
     mem_writes: tuple[int, ...]
+    scratch_ready: tuple[tuple[int, int], ...] = ()
+    """``(address, commit_cycle)`` for every scratch write issued by this bundle."""
 
 
 class StepObserver(Protocol):
@@ -121,6 +123,7 @@ class Machine:
         self.halted: bool = False
         self._pending_scratch: dict[int, list[tuple[int, int]]] = {}
         self._pending_mem: dict[int, list[tuple[int, int]]] = {}
+        self._step_scratch_ready: list[tuple[int, int]] = []
 
     def _commit_due(self, target_cycle: int) -> None:
         s_writes = self._pending_scratch.pop(target_cycle, None)
@@ -153,6 +156,7 @@ class Machine:
             )
 
     def _schedule_scratch(self, ready_cycle: int, addr: int, value: int) -> None:
+        self._step_scratch_ready.append((addr, ready_cycle))
         self._pending_scratch.setdefault(ready_cycle, []).append(
             (addr, value & self.config.word_mask)
         )
@@ -358,6 +362,7 @@ class Machine:
         m_writes: list[int] = []
         next_pc: int | None = None
         did_halt = False
+        self._step_scratch_ready = []
 
         for slot in bundle.for_engine(Engine.ALU):
             self._exec_alu(slot, s_reads, s_writes)
@@ -386,6 +391,7 @@ class Machine:
                     scratch_writes=frozenset(s_writes),
                     mem_reads=tuple(m_reads),
                     mem_writes=tuple(m_writes),
+                    scratch_ready=tuple(self._step_scratch_ready),
                 )
             )
 

@@ -24,6 +24,7 @@ class PipelineReport:
     pack: PackResult
     static_audit: StaticAuditReport
     verification: VerificationReport
+    base_seed: int | None = None
 
     @property
     def bound_consistent(self) -> bool:
@@ -89,7 +90,7 @@ def format_report(report: PipelineReport) -> str:
                 f"Verify: {verdict} score={score} "
                 f"({report.verification.summary.passed_cases}/"
                 f"{report.verification.summary.total_cases} cases, "
-                f"isolated={report.verification.isolated})"
+                f"isolated={report.verification.isolated}, seed={report.base_seed})"
             ),
             (
                 f"Digest: prog={report.verification.program_sha256[:12]} "
@@ -136,4 +137,5 @@ def report_to_dict(report: PipelineReport) -> dict[str, Any]:
         "total_cases": report.verification.summary.total_cases,
         "program_sha256": report.verification.program_sha256,
         "config_sha256": report.verification.config_sha256,
+        "base_seed": report.base_seed,
     }

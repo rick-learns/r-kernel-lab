@@ -30,7 +30,9 @@ Practical lessons distilled while designing, bounding, packing, and verifying VL
 6. **Enforce static and runtime policies together in the sealed runner.** Passing an
    `AuditPolicy` into a verification runner creates a false sense of security if the runner
    only wires up the runtime observer and ignores static flags (`allow_unwritten_scratch`,
-   `require_jump_free`). Run static audit once in the parent and runtime audit in every worker.
+   `require_jump_free`). Run static audit once in the parent and runtime audit in every worker. The
+   reverse also holds: once a program jumps, static checks can only approximate, so every
+   policy (including `allow_unwritten_scratch`) also needs a runtime check on the executed path.
 
 7. **Keep private denylists out of tracked code.** Structural hygiene rules (paths, emails,
    internal links) belong in the repository, while private denylist entries belong in runtime

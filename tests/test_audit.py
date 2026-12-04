@@ -196,3 +196,60 @@ def test_runtime_audit_write_only_region_violation() -> None:
             write_only_ranges=[range(2, 3)],
             fail_fast=True,
         )
+
+
+def _jump_program_reading_unwritten_scratch() -> Program:
+    # s[1] is read at pc=0 but only written at pc=1. The jump makes the static audit fall
+    # back to "written anywhere", so only the runtime audit can catch it.
+    return Program(
+        bundles=(
+            _bundle(Slot(Engine.ALU, "add", (2, 1, 1))),
+            _bundle(Slot(Engine.LOAD, "const", (1, 5)), Slot(Engine.FLOW, "jump", (2,))),
+            _bundle(Slot(Engine.FLOW, "halt")),
+        )
+    )
+
+
+def test_runtime_audit_catches_unwritten_scratch_read_in_jump_program() -> None:
+    cfg = default_config()
+    prog = _jump_program_reading_unwritten_scratch()
+    strict = AuditPolicy(allow_unwritten_scratch=False)
+
+    static_report = audit_static(prog, cfg, strict)
+    assert static_report.ok is True
+    assert static_report.unwritten_reads_exact is False
+
+    _, report = audit_execution(prog, cfg, [0], policy=strict)
+    assert report.ok is False
+    assert report.unwritten_scratch_reads == 1
+    assert report.violations[0].kind == "unwritten-scratch-read"
+    assert report.violations[0].addresses == (1,)
+
+    _, permissive = audit_execution(prog, cfg, [0])
+    assert permissive.ok is True
+    assert permissive.unwritten_scratch_reads == 1
+
+
+def test_runtime_audit_unwritten_scratch_respects_latency() -> None:
+    cfg = pipelined_config()  # LOAD latency = 2
+    strict = AuditPolicy(allow_unwritten_scratch=False)
+    early = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (1, 10))),  # visible from cycle 2
+            _bundle(Slot(Engine.ALU, "add", (2, 1, 1))),  # cycle 1: too early
+            _bundle(Slot(Engine.FLOW, "halt")),
+        )
+    )
+    _, report = audit_execution(early, cfg, [0], policy=strict)
+    assert [v.kind for v in report.violations] == ["unwritten-scratch-read"]
+
+    on_time = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (1, 10))),
+            _bundle(),
+            _bundle(Slot(Engine.ALU, "add", (2, 1, 1))),  # cycle 2: visible
+            _bundle(Slot(Engine.FLOW, "halt")),
+        )
+    )
+    _, report = audit_execution(on_time, cfg, [0], policy=strict)
+    assert report.ok is True

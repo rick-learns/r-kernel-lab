@@ -11,7 +11,7 @@ from kernel_lab.graph import OpGraph
 from kernel_lab.isa import Engine, MachineConfig
 from kernel_lab.pack import PriorityPolicy, pack_best
 from kernel_lab.sandbox.report import PipelineReport
-from kernel_lab.verify import WorkloadSpec, generate_suite, verify_program
+from kernel_lab.verify import WorkloadSpec, fresh_seed, generate_suite, verify_program
 
 DEFAULT_AUDIT_POLICY = AuditPolicy(allow_unwritten_scratch=False)
 
@@ -35,7 +35,7 @@ def run_pipeline(
     allow_scalarize: bool = False,
     include_mincut: bool = True,
     num_random: int = 8,
-    base_seed: int = 0,
+    base_seed: int | None = None,
     include_edges: bool = True,
     isolated: bool = True,
     workers: int = 1,
@@ -45,7 +45,12 @@ def run_pipeline(
 
     Defaults to ``DEFAULT_AUDIT_POLICY`` (rejecting reads of unwritten scratch). Pass
     ``audit_policy=None`` explicitly to disable policy enforcement.
+
+    ``base_seed=None`` (the default) draws a fresh seed from OS entropy so random cases
+    cannot be predicted in advance. The seed used is recorded in ``PipelineReport.base_seed``;
+    pass it back explicitly to replay the same suite.
     """
+    seed = fresh_seed() if base_seed is None else base_seed
     graph = design.build_graph(config)
     can_scalarize = (
         allow_scalarize
@@ -68,7 +73,7 @@ def run_pipeline(
     cases = generate_suite(
         design.workload(config),
         num_random=num_random,
-        base_seed=base_seed,
+        base_seed=seed,
         include_edges=include_edges,
     )
     verification = verify_program(
@@ -94,4 +99,5 @@ def run_pipeline(
         pack=pack,
         static_audit=static_audit,
         verification=verification,
+        base_seed=seed,
     )
