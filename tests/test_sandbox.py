@@ -173,3 +173,18 @@ def test_report_formatting_and_json_serialization() -> None:
     assert decoded["score_matches_pack"] is True
     assert decoded["packed_cycles"] == report.pack.total_cycles
     assert decoded["overall_bound"] == report.bounds.overall_bound
+
+
+def test_pipeline_draws_fresh_seed_by_default_and_records_it() -> None:
+    design = VectorAddDesign(num_vectors=2)
+    first = run_pipeline(design, compact_config(), num_random=2, isolated=False)
+    second = run_pipeline(design, compact_config(), num_random=2, isolated=False)
+    assert first.base_seed is not None and second.base_seed is not None
+    assert first.base_seed != second.base_seed
+    assert report_to_dict(first)["base_seed"] == first.base_seed
+    assert f"seed={first.base_seed}" in format_report(first)
+
+    replay = run_pipeline(
+        design, compact_config(), num_random=2, isolated=False, base_seed=first.base_seed
+    )
+    assert replay.base_seed == first.base_seed

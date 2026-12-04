@@ -34,6 +34,7 @@ class RuntimeAuditReport:
     scratch_read_old_events: int
     write_only_reads: int
     violations: tuple[RuntimeViolation, ...]
+    unwritten_scratch_reads: int = 0
 
     @property
     def ok(self) -> bool:
@@ -41,7 +42,7 @@ class RuntimeAuditReport:
 
 
 class RuntimeAuditor:
-    """StepObserver checking same-bundle memory double-writes, read-old, and write-only regions.
+    """StepObserver checking memory double-writes, read-old, write-only regions, and scratch init.
 
     Write-only region tracking marks a word as written at its store issue cycle rather
     than its commit cycle; for store latency > 1 this is conservative and therefore sound.
@@ -65,6 +66,9 @@ class RuntimeAuditor:
         self._mem_read_old_events: int = 0
         self._scratch_read_old_events: int = 0
         self._write_only_reads: int = 0
+        self._unwritten_scratch_reads: int = 0
+        # Earliest cycle at which each scratch word holds a committed program write.
+        self._scratch_defined_at: dict[int, int] = {}
         self._violations: list[RuntimeViolation] = []
 
     def _record(self, violation: RuntimeViolation) -> None:
@@ -149,6 +153,32 @@ class RuntimeAuditor:
                     )
                 )
 
+        # 5. Scratch read before any program write to that word has committed. Checked on
+        # the executed path, so it is exact for jump programs where the static audit can
+        # only approximate.
+        undefined = frozenset(
+            addr
+            for addr in event.scratch_reads
+            if self._scratch_defined_at.get(addr, event.cycle + 1) > event.cycle
+        )
+        if undefined:
+            self._unwritten_scratch_reads += 1
+            if not self.policy.allow_unwritten_scratch:
+                addrs = tuple(sorted(undefined))
+                self._record(
+                    RuntimeViolation(
+                        cycle=event.cycle,
+                        pc=event.pc,
+                        kind="unwritten-scratch-read",
+                        addresses=addrs,
+                        detail=f"read of scratch word(s) {addrs} before any committed write",
+                    )
+                )
+        for addr, ready in event.scratch_ready:
+            prev = self._scratch_defined_at.get(addr)
+            if prev is None or ready < prev:
+                self._scratch_defined_at[addr] = ready
+
     def report(self) -> RuntimeAuditReport:
         """Build an immutable report of all observed events and violations."""
         return RuntimeAuditReport(
@@ -158,6 +188,7 @@ class RuntimeAuditor:
             scratch_read_old_events=self._scratch_read_old_events,
             write_only_reads=self._write_only_reads,
             violations=tuple(self._violations),
+            unwritten_scratch_reads=self._unwritten_scratch_reads,
         )
 
 

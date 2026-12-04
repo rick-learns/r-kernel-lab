@@ -98,6 +98,25 @@ r-kernel-lab/
   tests/                 Unit, brute-force soundness, and end-to-end sealed tests
 ```
 
+## Trust Model
+
+The toolkit assumes the people running it and the designs they plug in are trusted.
+
+- **Programs** are JSON data run by a bounds-checked interpreter in a fresh `python -I -B`
+  process. They never execute as Python. The runtime audit enforces `AuditPolicy` on the
+  path actually executed, including uninitialized-scratch reads in programs with jumps.
+- **`KernelDesign` and `WorkloadSpec`** are Python and run in the calling process. Do not
+  load them from untrusted sources. To grade third-party work, accept serialized programs
+  only and keep workloads, expected outputs, and scoring under your control.
+- **Not yet hardened for hostile submitters:** no size caps on programs or forced cases, no
+  OS-level CPU/memory limits on the worker, no write-only output regions in sealed scoring,
+  and worker results are trusted as written. Add these before exposing verification to
+  untrusted users.
+- **Random cases** use a fresh OS-entropy seed by default. `PipelineReport.base_seed` records
+  it for replay.
+- **Fleet store** expects a state directory owned by the scheduler user (mode `0700`) and
+  ticket IDs from a trusted caller. Validate host aliases before passing them to SSH or rsync.
+
 ## Documentation & Templates
 
 - [Method](docs/method.md) — bound-first kernel design workflow

@@ -271,6 +271,33 @@ def test_verify_enforces_allow_unwritten_scratch_in_sealed_path() -> None:
     assert "unwritten" in strict.summary.failure_reason
 
 
+def test_verify_rejects_unwritten_scratch_read_in_jump_program() -> None:
+    cfg = default_config()
+    # The jump makes static audit treat s[1] as written (pc=1 writes it), but pc=0 reads it
+    # first. The sealed runtime audit must still reject it.
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.ALU, "add", (2, 1, 1))),
+            _bundle(Slot(Engine.LOAD, "const", (1, 5)), Slot(Engine.FLOW, "jump", (2,))),
+            _bundle(Slot(Engine.FLOW, "halt")),
+        )
+    )
+    case = TestCase(
+        name="jump_unwritten",
+        kind=CaseKind.RANDOM,
+        memory=(0,),
+        output_offset=0,
+        expected=(0,),
+    )
+    strict = AuditPolicy(allow_unwritten_scratch=False)
+    for isolated in (True, False):
+        report = verify_program(prog, cfg, [case], isolated=isolated, audit_policy=strict)
+        assert report.static_audit is not None and report.static_audit.ok is True
+        assert report.summary.accepted is False
+        assert report.summary.failure_reason is not None
+        assert "unwritten-scratch-read" in report.summary.failure_reason
+
+
 def test_verify_enforces_require_jump_free_in_sealed_path() -> None:
     cfg = compact_config()
     prog = _make_sum_n_jump_program()
