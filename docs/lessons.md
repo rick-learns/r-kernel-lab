@@ -4,7 +4,7 @@ Practical lessons distilled while designing, bounding, packing, and verifying VL
 
 1. **Bound before packing.** Writing a clever scheduler for a graph whose analytical lower
    bound already exceeds your target wastes hours. Release/tail window bounds and two-sided
-   min-cuts take milliseconds and tell you immediately whether to redesign the graph or tune
+   min-cuts run in seconds and tell you immediately whether to redesign the graph or tune
    the packer.
 
 2. **Naive resource totals miss phase bottlenecks.** A kernel whose first half is load-bound
@@ -14,8 +14,8 @@ Practical lessons distilled while designing, bounding, packing, and verifying VL
 
 3. **Test bound soundness by brute force, not by example numbers.** Hand-derived examples can
    hide off-by-one bugs under multi-cycle latency or zero-cycle weak edges. Testing every bound
-   against an exact branch-and-bound optimal scheduler on dozens of random tiny DAGs catches
-   unsound assumptions immediately.
+   against an independent exact branch-and-bound optimal scheduler on dozens of random tiny
+   DAGs catches unsound assumptions immediately.
 
 4. **Make the fast path type-safe instead of adding bypass flags.** Validating a program inside
    `Machine.__init__` is safe but $O(\text{cases} \times \text{program})$ during verification.
@@ -32,12 +32,13 @@ Practical lessons distilled while designing, bounding, packing, and verifying VL
    only wires up the runtime observer and ignores static flags (`allow_unwritten_scratch`,
    `require_jump_free`). Run static audit once in the parent and runtime audit in every worker.
 
-7. **Never store unsalted hashes of short strings in a public repo.** Low-entropy tokens (short
-   hostnames, names, or 32-bit constants) can be brute-forced from an unsalted SHA-256 prefix in
-   seconds. Keep generic structural rules in tracked code and load private denylists at runtime
-   from CI secrets or a gitignored local file, failing closed in CI when the secret is absent.
+7. **Keep private denylists out of tracked code.** Structural hygiene rules (paths, emails,
+   internal links) belong in the repository, while private denylist entries belong in runtime
+   CI secrets and a gitignored local file. Fail closed in CI when the secret is absent so
+   hygiene checks never silently turn into no-ops.
 
 8. **Bound backfill to prevent starvation on shared clusters.** Pure FIFO wastes idle slots
    behind wide jobs; unbounded backfill starves wide jobs forever. Capping backfill by the
-   head job's wait time (`backfill_max_s`) and gating new admissions on host temperature keeps
-   small shared clusters both busy and fair.
+   head job's wait time (`backfill_max_s`), scoping the guard to hosts the head can use, and
+   failing closed on missing temperature readings keeps small shared clusters busy, fair, and
+   safe.

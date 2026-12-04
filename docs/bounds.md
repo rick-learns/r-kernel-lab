@@ -1,8 +1,10 @@
 # Lower Bounds Reference
 
 Every bound in `kernel_lab.bounds` is a proven lower bound on the optimal schedule makespan
-$T^*$ of an `OpGraph` on a `MachineConfig`. No bound uses workload-specific constants or
-empirical fudge factors; all parameters come strictly from the graph and machine config.
+$T^*$ of an `OpGraph` on a `MachineConfig` (whose VLIW SIMD execution model is modelled on
+Anthropic's published performance take-home machine with configurable parameters). No bound
+uses workload-specific constants or empirical fudge factors; all parameters come strictly
+from the graph and machine config.
 
 ## Scheduling Model
 
@@ -31,6 +33,15 @@ $$q_i = \max\Bigl(d(i) - 1,\; \max_{(i,v)\in E_{\text{strict}}} (L(i) + q_v),\; 
 **Theorem.** For every valid schedule of makespan $T$ and every node $i$:
 
 $$r_i \le t_i \le T - 1 - q_i \qquad \text{and} \qquad T \ge \max_{i \in V} (r_i + 1 + q_i) = \text{CP}.$$
+
+*Proof sketch:*
+- $r_i \le t_i$ follows by induction in topological order: $t_i \ge 0$, every strict parent $u$
+  gives $t_i \ge t_u + L(u) \ge r_u + L(u)$, and every weak parent $u$ gives $t_i \ge t_u \ge r_u$.
+- $t_i + 1 + q_i \le T$ follows by induction in reverse topological order: the base case
+  $t_i + d(i) \le T$ gives $t_i + 1 + (d(i) - 1) \le T$, every strict child $v$ gives
+  $t_i + L(i) + 1 + q_v \le t_v + 1 + q_v \le T$, and every weak child $v$ gives
+  $t_i + 1 + q_v \le t_v + 1 + q_v \le T$.
+- Combining $r_i \le t_i$ with $t_i + 1 + q_i \le T$ yields $T \ge r_i + 1 + q_i$ for all $i$.
 
 *Assumptions:* valid DAG, positive engine latencies $L(e) \ge 1$.
 
@@ -64,8 +75,15 @@ with combined per-cycle lane capacity $C_{\text{VE}} = \text{limit}(\text{VALU})
 1. Combined `ALU + VALU` lane demand against $C_{\text{VE}}$;
 2. Scalar `ALU` demand against $\text{limit}(\text{ALU})$;
 3. `VALU` demand against $\text{limit}(\text{VALU})$ — restricted to non-flexible ops when
-   `respect_flexibility=True` (sound even if flexible elementwise ops are scalarized onto `ALU`),
-   or all `VALU` ops when `respect_flexibility=False`.
+   `respect_flexibility=True`, or all `VALU` ops when `respect_flexibility=False`.
+
+*Assumptions:*
+- `respect_flexibility=False`: sound for arbitrary positive latencies when `VALU` ops are not
+  scalarized onto `ALU`.
+- `respect_flexibility=True`: remains sound even if flexible elementwise `VALU` ops are
+  scalarized onto `vlen` `ALU` slots, **provided $\text{latency}(\text{ALU}) \ge \text{latency}(\text{VALU})$**
+  (otherwise scalarizing onto a faster `ALU` could shorten release/tail windows). `ve_bound`
+  and `compute_all_bounds` enforce this condition and raise `ValueError` if it is violated.
 
 ---
 
@@ -93,31 +111,41 @@ eliminates $t_x + 1$:
 $$T \ge \min_{\text{valid } (B, A)} \left[ \sum_{i \in B} c_B(i) + \sum_{i \in A} c_A(i) \right].$$
 
 This minimum over ancestor-closed partitions is solved exactly as an integer $s$-$t$ min-cut
-using pure-Python Dinic max-flow (with exact common-denominator scaling via $\text{lcm}(C_1, C_2)$)
-and rounded up with $\lceil \cdot \rceil$.
+using iterative pure-Python Dinic max-flow (reusing the closure graph per pivot, with exact
+common-denominator scaling via $\text{lcm}(C_1, C_2)$) and rounded up with $\lceil \cdot \rceil$.
 
 *Assumptions:* arbitrary positive engine latencies and weak edges.
 
 ---
 
-## 5. Scratch Mandatory-Liveness Bound (`bounds.scratch.scratch_bound`)
+## 5. Scratch Value-Liveness Bound & Footprint Report (`bounds.scratch.scratch_bound`)
 
-**Theorem.** Suppose a schedule has makespan $T \le H$. For any node $u$ writing scratch word
-$w$ consumed by strict child(ren) $v$ reading $w$:
+**Theorem (pre-allocation value liveness).** Treat each output word $(u, w)$ written by node
+$u$ and read by at least one strict child $v$ as a distinct live value (width $1$ for scalar,
+up to $\text{vlen}$ for vector). In any valid schedule of makespan $T \le H$ that admits a
+register allocation into $C = \text{config.scratch\_size}$ physical scratch words (without
+spilling or recomputation):
 
 - $u$ commits by cycle $\text{latest\_commit}(u, H) = (H - 1 - q_u) + L(u)$;
-- the last consumer reads $w$ no earlier than $\text{earliest\_last\_use}(u, w) = \max_v r_v$.
+- the last consumer reads $(u, w)$ no earlier than $\text{earliest\_last\_use}(u, w) = \max_v r_v$.
 
-Whenever $\text{latest\_commit}(u, H) \le \text{earliest\_last\_use}(u, w)$, word $w$ is
-guaranteed live throughout the closed interval $[\text{latest\_commit}(u, H), \text{earliest\_last\_use}(u, w)]$.
-The peak count of distinct guaranteed-live words $\text{live}(H)$ is monotonically
-non-increasing in $H$. If $\text{live}(H) > \text{config.scratch\_size}$, no schedule of
-makespan $\le H$ can fit in scratch, so binary search yields the minimum feasible $H$.
+Whenever $\text{latest\_commit}(u, H) \le \text{earliest\_last\_use}(u, w)$, value $(u, w)$
+is guaranteed live throughout $[\text{latest\_commit}(u, H), \text{earliest\_last\_use}(u, w)]$
+and must occupy a dedicated word. The peak count of simultaneously live values
+$\text{live}(H)$ is monotonically non-increasing in $H$. If $\text{live}(H) > C$, no schedule
+of makespan $\le H$ fits in $C$ words, and binary search up to the closed-form horizon where
+all intervals empty yields a sound lower bound $T \ge H + 1$.
+
+**Post-allocation scope:** once concrete scratch addresses are already allocated within
+$[0, C)$ with WAR/WAW edges, every valid schedule of the DAG already fits in $C$ words, so
+`lower_bound` is `0` and `ScratchBoundResult` reports the static footprint (`allocated_words`),
+largest single-op footprint, and peak mandatory live values.
 
 ---
 
 ## Soundness Testing
 
-`tests/test_bounds.py` verifies every bound against an exact branch-and-bound optimal
-scheduler (`optimal_makespan_bruteforce`) over randomized tiny DAGs with mixed engines, strict
-and weak edges, and both unit and multi-cycle pipelined latencies.
+`tests/test_bounds.py` verifies every bound against independent exact branch-and-bound
+optimal schedulers (`optimal_makespan_bruteforce` without using `tail` for pruning, plus
+scalarization-aware and scratch-capacity-constrained oracles) over randomized tiny DAGs with
+mixed engines, strict and weak edges, and both unit and multi-cycle pipelined latencies.
