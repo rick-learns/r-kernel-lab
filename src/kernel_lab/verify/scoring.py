@@ -90,7 +90,6 @@ def score_results(
     facts: ProgramFacts,
     *,
     strict_static_match: bool = True,
-    score_all_cases_for_jumps: bool = False,
 ) -> ScoreSummary:
     """Compute a jump-aware score summary from per-case results and static ProgramFacts.
 
@@ -98,10 +97,9 @@ def score_results(
     - Every case (random, edge, forced) must complete without error and match expected outputs.
     - For jump-free programs: all cases must finish in identical cycles (and match
       ``facts.static_cycles`` when ``strict_static_match`` is enabled). Score = fixed cycle count.
-    - For jump programs (jump-aware mode): score = worst-case (maximum) cycles over scored cases.
-      By default, scored cases are random draws when present (so edge/forced cases verify
-      correctness and are reported separately), or all cases when ``score_all_cases_for_jumps``
-      is True or no random cases were run.
+    - For jump programs (jump-aware mode): score = worst-case (maximum) cycles across ALL
+      cases (random, edge, and forced). Random distribution, edge cycles, and forced cycles
+      are also reported separately for diagnostics.
     """
     total = len(results)
     if total == 0:
@@ -109,7 +107,6 @@ def score_results(
 
     passed_count = sum(1 for r in results if r.passed and r.error is None)
     failed_count = total - passed_count
-
     errors = [r for r in results if r.error is not None]
     wrong = [r for r in results if r.error is None and not r.passed]
 
@@ -123,107 +120,54 @@ def score_results(
         r.name: r.cycles for r in results if r.kind is CaseKind.FORCED and r.cycles is not None
     }
     random_dist = compute_distribution(random_cycles) if random_cycles else None
-
     mode = "fixed" if facts.jump_free else "worst-case-observed"
+
+    def _fail(reason: str) -> ScoreSummary:
+        return ScoreSummary(
+            verdict="failed",
+            jump_free=facts.jump_free,
+            score=None,
+            score_mode=mode,
+            total_cases=total,
+            passed_cases=passed_count,
+            failed_cases=failed_count,
+            random_distribution=random_dist,
+            edge_cycles=edge_cycles,
+            forced_cycles=forced_cycles,
+            facts=facts,
+            failure_reason=reason,
+        )
 
     if errors:
         first = errors[0]
-        return ScoreSummary(
-            verdict="failed",
-            jump_free=facts.jump_free,
-            score=None,
-            score_mode=mode,
-            total_cases=total,
-            passed_cases=passed_count,
-            failed_cases=failed_count,
-            random_distribution=random_dist,
-            edge_cycles=edge_cycles,
-            forced_cycles=forced_cycles,
-            facts=facts,
-            failure_reason=f"{len(errors)} case(s) errored, e.g. {first.name}: {first.error}",
-        )
+        return _fail(f"{len(errors)} case(s) errored, e.g. {first.name}: {first.error}")
 
     if wrong:
         first = wrong[0]
-        return ScoreSummary(
-            verdict="failed",
-            jump_free=facts.jump_free,
-            score=None,
-            score_mode=mode,
-            total_cases=total,
-            passed_cases=passed_count,
-            failed_cases=failed_count,
-            random_distribution=random_dist,
-            edge_cycles=edge_cycles,
-            forced_cycles=forced_cycles,
-            facts=facts,
-            failure_reason=(
-                f"wrong answer on {len(wrong)}/{total} case(s), "
-                f"e.g. {first.name} ({first.mismatches} mismatched word(s))"
-            ),
+        return _fail(
+            f"wrong answer on {len(wrong)}/{total} case(s), "
+            f"e.g. {first.name} ({first.mismatches} mismatched word(s))"
         )
 
     all_cycles = [r.cycles for r in results if r.cycles is not None]
     if len(all_cycles) != total:
-        return ScoreSummary(
-            verdict="failed",
-            jump_free=facts.jump_free,
-            score=None,
-            score_mode=mode,
-            total_cases=total,
-            passed_cases=passed_count,
-            failed_cases=failed_count,
-            random_distribution=random_dist,
-            edge_cycles=edge_cycles,
-            forced_cycles=forced_cycles,
-            facts=facts,
-            failure_reason="missing cycle count on passing case",
-        )
+        return _fail("missing cycle count on passing case")
 
     if facts.jump_free:
         unique_cycles = sorted(set(all_cycles))
         if len(unique_cycles) != 1:
-            return ScoreSummary(
-                verdict="failed",
-                jump_free=True,
-                score=None,
-                score_mode=mode,
-                total_cases=total,
-                passed_cases=passed_count,
-                failed_cases=failed_count,
-                random_distribution=random_dist,
-                edge_cycles=edge_cycles,
-                forced_cycles=forced_cycles,
-                facts=facts,
-                failure_reason=f"jump-free program produced varying cycle counts: {unique_cycles}",
-            )
+            return _fail(f"jump-free program produced varying cycle counts: {unique_cycles}")
         if (
             strict_static_match
             and facts.static_cycles is not None
             and unique_cycles[0] != facts.static_cycles
         ):
-            return ScoreSummary(
-                verdict="failed",
-                jump_free=True,
-                score=None,
-                score_mode=mode,
-                total_cases=total,
-                passed_cases=passed_count,
-                failed_cases=failed_count,
-                random_distribution=random_dist,
-                edge_cycles=edge_cycles,
-                forced_cycles=forced_cycles,
-                facts=facts,
-                failure_reason=(
-                    f"static cycles {facts.static_cycles} != simulated cycles {unique_cycles[0]}"
-                ),
+            return _fail(
+                f"static cycles {facts.static_cycles} != simulated cycles {unique_cycles[0]}"
             )
         score = unique_cycles[0]
     else:
-        if score_all_cases_for_jumps or not random_cycles:
-            score = max(all_cycles)
-        else:
-            score = max(random_cycles)
+        score = max(all_cycles)
 
     return ScoreSummary(
         verdict="accepted",

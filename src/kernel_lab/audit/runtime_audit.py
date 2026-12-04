@@ -28,7 +28,7 @@ class RuntimeViolation:
 class RuntimeAuditReport:
     """Summary of runtime hazard and memory-access audit checks."""
 
-    cycles: int
+    bundles_observed: int
     mem_double_writes: int
     mem_read_old_events: int
     scratch_read_old_events: int
@@ -41,7 +41,11 @@ class RuntimeAuditReport:
 
 
 class RuntimeAuditor:
-    """StepObserver checking same-bundle memory double-writes, read-old, and write-only regions."""
+    """StepObserver checking same-bundle memory double-writes, read-old, and write-only regions.
+
+    Write-only region tracking marks a word as written at its store issue cycle rather
+    than its commit cycle; for store latency > 1 this is conservative and therefore sound.
+    """
 
     def __init__(
         self,
@@ -56,7 +60,7 @@ class RuntimeAuditor:
         for r in write_only_ranges:
             self._write_only_words.update(r)
         self._written_write_only: set[int] = set()
-        self._cycles: int = 0
+        self._bundles_observed: int = 0
         self._mem_double_writes: int = 0
         self._mem_read_old_events: int = 0
         self._scratch_read_old_events: int = 0
@@ -73,7 +77,7 @@ class RuntimeAuditor:
 
     def on_step(self, event: StepEvent) -> None:
         """Inspect one bundle's scratch and memory reads/writes before commit."""
-        self._cycles += 1
+        self._bundles_observed += 1
 
         # 1. Fatal: same-bundle memory double-write
         seen_writes: set[int] = set()
@@ -148,7 +152,7 @@ class RuntimeAuditor:
     def report(self) -> RuntimeAuditReport:
         """Build an immutable report of all observed events and violations."""
         return RuntimeAuditReport(
-            cycles=self._cycles,
+            bundles_observed=self._bundles_observed,
             mem_double_writes=self._mem_double_writes,
             mem_read_old_events=self._mem_read_old_events,
             scratch_read_old_events=self._scratch_read_old_events,

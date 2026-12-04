@@ -7,7 +7,12 @@ from kernel_lab.audit.runtime_audit import (
     RuntimeViolation,
     audit_execution,
 )
-from kernel_lab.audit.static_audit import AuditPolicy, StaticAuditReport, audit_static
+from kernel_lab.audit.static_audit import (
+    AuditPolicy,
+    StaticAuditReport,
+    audit_static,
+    audit_static_validated,
+)
 
 __all__ = [
     "AuditFailure",
@@ -18,4 +23,5 @@ __all__ = [
     "StaticAuditReport",
     "audit_execution",
     "audit_static",
+    "audit_static_validated",
 ]

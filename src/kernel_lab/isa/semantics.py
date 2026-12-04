@@ -8,7 +8,7 @@ from typing import Protocol
 
 from kernel_lab.isa.config import Engine, MachineConfig
 from kernel_lab.isa.opcodes import Bundle, Program, Slot
-from kernel_lab.isa.validate import validate_program
+from kernel_lab.isa.validate import ValidatedProgram, validate_program
 
 
 class ExecutionError(RuntimeError):
@@ -104,19 +104,18 @@ class Machine:
 
     def __init__(
         self,
-        config: MachineConfig,
-        program: Program,
+        validated: ValidatedProgram,
         memory: Sequence[int],
         *,
         observer: StepObserver | None = None,
     ) -> None:
-        validate_program(program, config)
-        self.config = config
-        self.program = program
+        self.validated = validated
+        self.config = validated.config
+        self.program = validated.program
         self.observer = observer
-        mask = config.word_mask
+        mask = self.config.word_mask
         self.memory: list[int] = [int(v) & mask for v in memory]
-        self.scratch: list[int] = [0] * config.scratch_size
+        self.scratch: list[int] = [0] * self.config.scratch_size
         self.pc: int = 0
         self.cycle: int = 0
         self.halted: bool = False
@@ -420,6 +419,16 @@ class Machine:
         )
 
 
+def run_validated(
+    validated: ValidatedProgram,
+    memory: Sequence[int],
+    *,
+    observer: StepObserver | None = None,
+) -> ExecutionResult:
+    """Execute a previously validated program without re-validating it."""
+    return Machine(validated, memory, observer=observer).run()
+
+
 def run_program(
     config: MachineConfig,
     program: Program,
@@ -427,5 +436,5 @@ def run_program(
     *,
     observer: StepObserver | None = None,
 ) -> ExecutionResult:
-    """Convenience helper to instantiate Machine and run a program to completion."""
-    return Machine(config, program, memory, observer=observer).run()
+    """Validate and run a program to completion."""
+    return run_validated(validate_program(program, config), memory, observer=observer)

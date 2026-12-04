@@ -8,11 +8,11 @@ from kernel_lab.verify.cases import (
     generate_suite,
     parse_forced_cases,
 )
+from kernel_lab.verify.codec import config_digest, program_digest
 from kernel_lab.verify.runner import (
     SealedRunner,
     VerificationError,
     VerificationReport,
-    program_digest,
     verify_program,
 )
 from kernel_lab.verify.scoring import (
@@ -34,6 +34,7 @@ __all__ = [
     "VerificationReport",
     "WorkloadSpec",
     "compute_distribution",
+    "config_digest",
     "fresh_seed",
     "generate_suite",
     "parse_forced_cases",

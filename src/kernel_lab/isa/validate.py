@@ -37,6 +37,15 @@ class ProgramFacts:
     peak_scratch: int
 
 
+@dataclass(frozen=True)
+class ValidatedProgram:
+    """Typed witness that a Program passed static validation against a MachineConfig."""
+
+    program: Program
+    config: MachineConfig
+    facts: ProgramFacts
+
+
 def _check_scratch_span(
     start: int,
     width: int,
@@ -135,8 +144,8 @@ def _validate_slot(
     return fp.reads, fp.writes, spec.is_jump
 
 
-def validate_program(program: Program, config: MachineConfig) -> ProgramFacts:
-    """Validate a program against config and return static summary facts."""
+def validate_program(program: Program, config: MachineConfig) -> ValidatedProgram:
+    """Validate a program against config and return a ValidatedProgram with static facts."""
     bundle_count = len(program.bundles)
     jump_free = True
     issue_cycles = 0
@@ -202,7 +211,7 @@ def validate_program(program: Program, config: MachineConfig) -> ProgramFacts:
     drain_cycles = max(0, max_commit_cycle - issue_cycles) if jump_free else 0
     total_static = (issue_cycles + drain_cycles) if jump_free else None
 
-    return ProgramFacts(
+    facts = ProgramFacts(
         bundle_count=bundle_count,
         jump_free=jump_free,
         static_cycles=total_static,
@@ -212,3 +221,4 @@ def validate_program(program: Program, config: MachineConfig) -> ProgramFacts:
         engine_floors=engine_floors,
         peak_scratch=peak_scratch,
     )
+    return ValidatedProgram(program=program, config=config, facts=facts)

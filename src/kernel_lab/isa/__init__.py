@@ -29,8 +29,14 @@ from kernel_lab.isa.semantics import (
     StepObserver,
     eval_binary_op,
     run_program,
+    run_validated,
 )
-from kernel_lab.isa.validate import ProgramFacts, ValidationError, validate_program
+from kernel_lab.isa.validate import (
+    ProgramFacts,
+    ValidatedProgram,
+    ValidationError,
+    validate_program,
+)
 
 __all__ = [
     "BINARY_ALU_OPS",
@@ -51,6 +57,7 @@ __all__ = [
     "SlotFootprint",
     "StepEvent",
     "StepObserver",
+    "ValidatedProgram",
     "ValidationError",
     "compact_config",
     "default_config",
@@ -58,6 +65,7 @@ __all__ = [
     "lookup_op",
     "pipelined_config",
     "run_program",
+    "run_validated",
     "slot_footprint",
     "validate_program",
 ]

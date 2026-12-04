@@ -9,6 +9,7 @@ from kernel_lab.isa import (
     MachineConfig,
     Program,
     ProgramFacts,
+    ValidatedProgram,
     lookup_op,
     slot_footprint,
     validate_program,
@@ -30,6 +31,7 @@ class StaticAuditReport:
 
     facts: ProgramFacts
     unwritten_reads: frozenset[int]
+    unwritten_reads_exact: bool
     same_bundle_read_old: tuple[tuple[int, frozenset[int]], ...]
     jump_pcs: tuple[int, ...]
     idle_slots: dict[Engine, int]
@@ -41,19 +43,15 @@ class StaticAuditReport:
         return not self.issues
 
 
-def audit_static(
-    program: Program,
-    config: MachineConfig,
+def audit_static_validated(
+    validated: ValidatedProgram,
     policy: AuditPolicy | None = None,
 ) -> StaticAuditReport:
-    """Run static ISA validation followed by read-old, scratch-init, and utilization checks.
-
-    Raises:
-        ValidationError: On hard ISA violations (slot overflow, out-of-bounds scratch,
-            bad jump targets, or same-bundle scratch double-writes).
-    """
+    """Run static read-old, scratch-init, and utilization checks on a ValidatedProgram."""
     active_policy = policy or AuditPolicy()
-    facts = validate_program(program, config)
+    program = validated.program
+    config = validated.config
+    facts = validated.facts
 
     # Track when each scratch word becomes defined. For straight-line programs, track exact
     # visibility cycle (pc + latency); for jump programs, track words written anywhere prior
@@ -133,9 +131,24 @@ def audit_static(
     return StaticAuditReport(
         facts=facts,
         unwritten_reads=frozenset(unwritten_reads),
+        unwritten_reads_exact=facts.jump_free,
         same_bundle_read_old=tuple(same_bundle_read_old),
         jump_pcs=tuple(jump_pcs),
         idle_slots=idle_slots,
         ve_utilization=ve_util,
         issues=tuple(issues),
     )
+
+
+def audit_static(
+    program: Program,
+    config: MachineConfig,
+    policy: AuditPolicy | None = None,
+) -> StaticAuditReport:
+    """Run static ISA validation followed by read-old, scratch-init, and utilization checks.
+
+    Raises:
+        ValidationError: On hard ISA violations (slot overflow, out-of-bounds scratch,
+            bad jump targets, or same-bundle scratch double-writes).
+    """
+    return audit_static_validated(validate_program(program, config), policy=policy)

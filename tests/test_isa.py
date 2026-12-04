@@ -8,16 +8,19 @@ from kernel_lab.isa import (
     Bundle,
     Engine,
     ExecutionError,
+    Machine,
     MachineConfig,
     Program,
     Slot,
     StepEvent,
+    ValidatedProgram,
     ValidationError,
     compact_config,
     default_config,
     eval_binary_op,
     pipelined_config,
     run_program,
+    run_validated,
     slot_footprint,
     validate_program,
 )
@@ -27,7 +30,7 @@ def _bundle(*slots: Slot) -> Bundle:
     return Bundle.from_slots(slots)
 
 
-def test_machine_config_validation_and_immutability() -> None:
+def test_machine_config_defaults_and_immutability() -> None:
     cfg = default_config()
     assert cfg.vlen == 8
     assert cfg.word_mask == (1 << 32) - 1
@@ -35,36 +38,41 @@ def test_machine_config_validation_and_immutability() -> None:
     with pytest.raises(TypeError):
         cfg.slot_limits[Engine.ALU] = 99  # type: ignore[index]
 
-    with pytest.raises(ValueError, match="vlen"):
-        MachineConfig(vlen=0)
-    with pytest.raises(ValueError, match="scratch_size"):
-        MachineConfig(scratch_size=-1)
-    with pytest.raises(ValueError, match="word_bits"):
-        MachineConfig(word_bits=128)
-    with pytest.raises(ValueError, match="slot limit"):
-        MachineConfig(slot_limits={Engine.ALU: -1})
-    with pytest.raises(ValueError, match="latency"):
-        MachineConfig(latencies={Engine.LOAD: 0})
+
+@pytest.mark.parametrize(
+    ("kwargs", "pattern"),
+    [
+        ({"vlen": 0}, "vlen"),
+        ({"scratch_size": -1}, "scratch_size"),
+        ({"word_bits": 128}, "word_bits"),
+        ({"slot_limits": {Engine.ALU: -1}}, "slot limit"),
+        ({"latencies": {Engine.LOAD: 0}}, "latency"),
+    ],
+)
+def test_machine_config_rejects_invalid_fields(kwargs: dict[str, object], pattern: str) -> None:
+    with pytest.raises(ValueError, match=pattern):
+        MachineConfig(**kwargs)  # type: ignore[arg-type]
 
 
-def test_program_json_roundtrip_and_malformed_rejection() -> None:
+def test_program_json_roundtrip() -> None:
     prog = Program(
         bundles=(
             _bundle(Slot(Engine.LOAD, "const", (0, 42)), Slot(Engine.FLOW, "nop")),
             _bundle(Slot(Engine.FLOW, "halt")),
         )
     )
-    raw = prog.to_json_obj()
-    restored = Program.from_json_obj(raw)
+    restored = Program.from_json_obj(prog.to_json_obj())
     assert restored.bundles == prog.bundles
 
+
+def test_program_from_json_rejects_bool_and_unknown_engine() -> None:
     with pytest.raises(ValueError, match="plain ints"):
         Program.from_json_obj([{"load": [["const", 0, True]]}])
     with pytest.raises(ValueError, match="Unknown engine"):
         Program.from_json_obj([{"unknown": [["nop"]]}])
 
 
-def test_slot_footprint_covers_scalar_vector_and_lane_ops() -> None:
+def test_slot_footprint_scalar_vector_lane_and_store() -> None:
     cfg = compact_config()  # vlen=4
     assert slot_footprint(Slot(Engine.ALU, "add", (2, 0, 1)), cfg) == (
         slot_footprint(Slot(Engine.ALU, "sub", (2, 0, 1)), cfg)
@@ -82,18 +90,18 @@ def test_slot_footprint_covers_scalar_vector_and_lane_ops() -> None:
     assert fp_store.reads == (1, 8, 9, 10, 11)
 
 
-def test_validator_rejects_limit_bounds_double_write_and_bad_jumps() -> None:
-    cfg = compact_config()  # vlen=4, scratch=256, alu=4, valu=2, load=1, store=1, flow=1
-
-    # Slot limit exceeded (2 loads > limit 1)
-    too_many_loads = Program(
+def test_validator_rejects_slot_limit_overflow() -> None:
+    cfg = compact_config()  # load limit = 1
+    prog = Program(
         bundles=(_bundle(Slot(Engine.LOAD, "const", (0, 1)), Slot(Engine.LOAD, "const", (1, 2))),)
     )
     with pytest.raises(ValidationError, match="exceeds limit"):
-        validate_program(too_many_loads, cfg)
+        validate_program(prog, cfg)
 
-    # Same-bundle double write (vector overlaps scalar)
-    double_write = Program(
+
+def test_validator_rejects_same_bundle_scratch_double_write() -> None:
+    cfg = compact_config()
+    prog = Program(
         bundles=(
             _bundle(
                 Slot(Engine.VALU, "vbroadcast", (4, 0)),
@@ -102,36 +110,38 @@ def test_validator_rejects_limit_bounds_double_write_and_bad_jumps() -> None:
         )
     )
     with pytest.raises(ValidationError, match="written twice"):
-        validate_program(double_write, cfg)
+        validate_program(prog, cfg)
 
-    # Out-of-bounds vector scratch range
-    oob_vec = Program(bundles=(_bundle(Slot(Engine.VALU, "vbroadcast", (254, 0))),))
+
+def test_validator_rejects_oob_scratch_and_lane_bounds() -> None:
+    cfg = compact_config()  # vlen=4, scratch=256
     with pytest.raises(ValidationError, match="out of"):
-        validate_program(oob_vec, cfg)
-
-    # Bad load_lane index and negative base
-    bad_lane = Program(bundles=(_bundle(Slot(Engine.LOAD, "load_lane", (0, 4, 4))),))
+        validate_program(
+            Program(bundles=(_bundle(Slot(Engine.VALU, "vbroadcast", (254, 0))),)), cfg
+        )
     with pytest.raises(ValidationError, match="lane 4"):
-        validate_program(bad_lane, cfg)
-    neg_base = Program(bundles=(_bundle(Slot(Engine.LOAD, "load_lane", (-1, 4, 1))),))
+        validate_program(
+            Program(bundles=(_bundle(Slot(Engine.LOAD, "load_lane", (0, 4, 4))),)), cfg
+        )
     with pytest.raises(ValidationError, match="non-negative"):
-        validate_program(neg_base, cfg)
+        validate_program(
+            Program(bundles=(_bundle(Slot(Engine.LOAD, "load_lane", (-1, 4, 1))),)), cfg
+        )
 
-    # Bad absolute and relative jump targets
-    bad_jump = Program(bundles=(_bundle(Slot(Engine.FLOW, "jump", (5,))),))
+
+def test_validator_rejects_bad_jumps_and_bool_operands() -> None:
+    cfg = compact_config()
     with pytest.raises(ValidationError, match="jump target"):
-        validate_program(bad_jump, cfg)
-    bad_rel = Program(bundles=(_bundle(Slot(Engine.FLOW, "cond_jump_rel", (0, -3))),))
+        validate_program(Program(bundles=(_bundle(Slot(Engine.FLOW, "jump", (5,))),)), cfg)
     with pytest.raises(ValidationError, match="relative target"):
-        validate_program(bad_rel, cfg)
-
-    # Bool rejected as operand
-    bool_op = Program(bundles=(_bundle(Slot(Engine.LOAD, "const", (0, True))),))
+        validate_program(
+            Program(bundles=(_bundle(Slot(Engine.FLOW, "cond_jump_rel", (0, -3))),)), cfg
+        )
     with pytest.raises(ValidationError, match="plain ints"):
-        validate_program(bool_op, cfg)
+        validate_program(Program(bundles=(_bundle(Slot(Engine.LOAD, "const", (0, True))),)), cfg)
 
 
-def test_validator_program_facts_static_cycles_and_floors() -> None:
+def test_validate_program_returns_validated_program_and_facts() -> None:
     cfg = compact_config()
     prog = Program(
         bundles=(
@@ -140,16 +150,22 @@ def test_validator_program_facts_static_cycles_and_floors() -> None:
             _bundle(Slot(Engine.ALU, "add", (2, 1, 0))),  # unreachable after halt
         )
     )
-    facts = validate_program(prog, cfg)
-    assert facts.bundle_count == 3
-    assert facts.jump_free is True
-    assert facts.static_cycles == 2
-    assert facts.slot_counts[Engine.ALU] == 2
-    assert facts.engine_floors[Engine.ALU] == 1
-    assert facts.peak_scratch == 3
+    validated = validate_program(prog, cfg)
+    assert isinstance(validated, ValidatedProgram)
+    assert validated.facts.bundle_count == 3
+    assert validated.facts.jump_free is True
+    assert validated.facts.static_cycles == 2
+    assert validated.facts.slot_counts[Engine.ALU] == 2
+    assert validated.facts.engine_floors[Engine.ALU] == 1
+    assert validated.facts.peak_scratch == 3
+
+    res = run_validated(validated, [])
+    assert res.cycles == 2
+    assert res.scratch[1] == 10
+    assert Machine(validated, []).run().scratch[1] == 10
 
 
-def test_binary_alu_semantics_and_errors() -> None:
+def test_binary_alu_semantics_and_divide_by_zero() -> None:
     mask8 = 0xFF
     assert eval_binary_op("add", 250, 10, word_bits=8, mask=mask8) == 4
     assert eval_binary_op("sub", 2, 5, word_bits=8, mask=mask8) == 253
@@ -168,8 +184,6 @@ def test_binary_alu_semantics_and_errors() -> None:
 
 def test_vliw_read_old_semantics_scratch_and_memory() -> None:
     cfg = default_config()
-    # Initialize s[0]=10, s[1]=20, s[2]=0 (mem addr 0 holds 99)
-    # In one bundle: swap s[0] and s[1] via add with zero s[3], AND load mem[0] while storing 10
     prog = Program(
         bundles=(
             _bundle(
@@ -204,15 +218,15 @@ def test_pipelined_load_latency_and_drain() -> None:
             _bundle(Slot(Engine.LOAD, "const", (4, 55))),  # issued c=3, ready c=5 (drains)
         )
     )
-    facts = validate_program(prog, cfg)
-    res = run_program(cfg, prog, [77])
+    validated = validate_program(prog, cfg)
+    res = run_validated(validated, [77])
     assert res.scratch[1] == 77
     assert res.scratch[2] == 0
     assert res.scratch[3] == 77
     assert res.scratch[4] == 55
-    assert facts.issue_cycles == 4
-    assert facts.drain_cycles == 1
-    assert facts.static_cycles == res.cycles == 5
+    assert validated.facts.issue_cycles == 4
+    assert validated.facts.drain_cycles == 1
+    assert validated.facts.static_cycles == res.cycles == 5
 
 
 def test_bundle_and_program_immutability() -> None:
@@ -228,9 +242,6 @@ def test_out_of_order_commits_older_higher_latency_lands_last() -> None:
     cfg = MachineConfig(
         latencies={Engine.LOAD: 3, Engine.ALU: 1, Engine.VALU: 1, Engine.STORE: 1, Engine.FLOW: 1}
     )
-    # Cycle 0: LOAD writes s[5]=100 (commits at cycle 3)
-    # Cycle 1: ALU writes s[5]=0 (commits at cycle 2)
-    # Cycle 2: s[5] is 0; Cycle 3: LOAD commits s[5]=100 last!
     prog = Program(
         bundles=(
             _bundle(Slot(Engine.LOAD, "const", (5, 100))),
@@ -247,21 +258,19 @@ def test_out_of_order_commits_older_higher_latency_lands_last() -> None:
 
 def test_control_flow_loop_and_observer() -> None:
     cfg = compact_config()
-    # Sum mem[0..4) into s[2] using a loop with cond_jump_rel
-    # s[0] = idx (0), s[1] = limit (4), s[2] = acc (0), s[3] = val, s[4] = cond
     prog = Program(
         bundles=(
-            _bundle(Slot(Engine.LOAD, "const", (1, 4))),  # pc=0
+            _bundle(Slot(Engine.LOAD, "const", (1, 4))),
             _bundle(
-                Slot(Engine.LOAD, "load", (3, 0)),  # pc=1: s[3] = mem[idx]
-                Slot(Engine.FLOW, "add_imm", (0, 0, 1)),  # idx += 1
+                Slot(Engine.LOAD, "load", (3, 0)),
+                Slot(Engine.FLOW, "add_imm", (0, 0, 1)),
             ),
             _bundle(
-                Slot(Engine.ALU, "add", (2, 2, 3)),  # pc=2: acc += s[3]
-                Slot(Engine.ALU, "lt", (4, 0, 1)),  # cond = (idx < 4)
+                Slot(Engine.ALU, "add", (2, 2, 3)),
+                Slot(Engine.ALU, "lt", (4, 0, 1)),
             ),
-            _bundle(Slot(Engine.FLOW, "cond_jump_rel", (4, -3))),  # pc=3: loop back to pc=1
-            _bundle(Slot(Engine.FLOW, "halt")),  # pc=4
+            _bundle(Slot(Engine.FLOW, "cond_jump_rel", (4, -3))),
+            _bundle(Slot(Engine.FLOW, "halt")),
         )
     )
     events: list[StepEvent] = []
@@ -270,11 +279,11 @@ def test_control_flow_loop_and_observer() -> None:
         def on_step(self, event: StepEvent) -> None:
             events.append(event)
 
-    facts = validate_program(prog, cfg)
-    assert facts.jump_free is False
-    assert facts.static_cycles is None
+    validated = validate_program(prog, cfg)
+    assert validated.facts.jump_free is False
+    assert validated.facts.static_cycles is None
 
-    res = run_program(cfg, prog, [3, 5, 7, 11], observer=Recorder())
+    res = run_validated(validated, [3, 5, 7, 11], observer=Recorder())
     assert res.halted is True
     assert res.scratch[2] == 26
     assert res.cycles == 1 + 4 * 3 + 1
@@ -282,19 +291,18 @@ def test_control_flow_loop_and_observer() -> None:
     assert [e.mem_reads for e in events if e.mem_reads] == [(0,), (1,), (2,), (3,)]
 
 
-def test_vector_add_and_madd_end_to_end() -> None:
+def test_vector_madd_end_to_end() -> None:
     cfg = compact_config()  # vlen=4
-    # Memory layout: [0..4)=a, [4..8)=b, [8..12)=c, [12..16)=out (a*b + c)
     prog = Program(
         bundles=(
-            _bundle(Slot(Engine.LOAD, "const", (0, 0))),  # addr_a = 0
-            _bundle(Slot(Engine.LOAD, "const", (1, 4))),  # addr_b = 4
-            _bundle(Slot(Engine.LOAD, "const", (2, 8))),  # addr_c = 8
-            _bundle(Slot(Engine.LOAD, "const", (3, 12))),  # addr_out = 12
-            _bundle(Slot(Engine.LOAD, "vload", (16, 0))),  # v[16..20) = a
-            _bundle(Slot(Engine.LOAD, "vload", (20, 1))),  # v[20..24) = b
-            _bundle(Slot(Engine.LOAD, "vload", (24, 2))),  # v[24..28) = c
-            _bundle(Slot(Engine.VALU, "madd", (28, 16, 20, 24))),  # v[28..32) = a*b + c
+            _bundle(Slot(Engine.LOAD, "const", (0, 0))),
+            _bundle(Slot(Engine.LOAD, "const", (1, 4))),
+            _bundle(Slot(Engine.LOAD, "const", (2, 8))),
+            _bundle(Slot(Engine.LOAD, "const", (3, 12))),
+            _bundle(Slot(Engine.LOAD, "vload", (16, 0))),
+            _bundle(Slot(Engine.LOAD, "vload", (20, 1))),
+            _bundle(Slot(Engine.LOAD, "vload", (24, 2))),
+            _bundle(Slot(Engine.VALU, "madd", (28, 16, 20, 24))),
             _bundle(Slot(Engine.STORE, "vstore", (3, 28)), Slot(Engine.FLOW, "halt")),
         )
     )
@@ -303,7 +311,7 @@ def test_vector_add_and_madd_end_to_end() -> None:
     assert res.memory[12:16] == [15, 46, 97, 168]
 
 
-def test_runtime_errors_oob_memory_and_cycle_cap() -> None:
+def test_runtime_errors_cycle_cap_oob_mem_and_bad_indirect_jump() -> None:
     cfg = MachineConfig(max_cycles=10)
     infinite = Program(bundles=(_bundle(Slot(Engine.FLOW, "jump", (0,))),))
     with pytest.raises(ExecutionError, match="cycle limit"):
@@ -323,44 +331,47 @@ def test_runtime_errors_oob_memory_and_cycle_cap() -> None:
         run_program(cfg, oob_indirect, [])
 
 
-def test_select_vselect_vbroadcast_load_lane_and_jump_indirect() -> None:
+def test_select_and_vselect() -> None:
     cfg = compact_config()  # vlen=4
-    # Memory holds [100, 101, 102, 103, 104]
     prog = Program(
         bundles=(
-            _bundle(Slot(Engine.LOAD, "const", (0, 1))),  # s[0] = 1 (true cond)
+            _bundle(Slot(Engine.LOAD, "const", (0, 1))),
             _bundle(Slot(Engine.LOAD, "const", (1, 10))),
             _bundle(Slot(Engine.LOAD, "const", (2, 20))),
-            _bundle(Slot(Engine.LOAD, "const", (3, 4))),  # mem index 4
             _bundle(
-                Slot(Engine.FLOW, "select", (4, 0, 1, 2)),  # s[4] = 10
-                Slot(Engine.VALU, "vbroadcast", (8, 1)),  # v[8..12) = [10,10,10,10]
-                Slot(Engine.VALU, "vbroadcast", (12, 2)),  # v[12..16) = [20,20,20,20]
+                Slot(Engine.FLOW, "select", (4, 0, 1, 2)),
+                Slot(Engine.VALU, "vbroadcast", (8, 1)),
+                Slot(Engine.VALU, "vbroadcast", (12, 2)),
             ),
-            _bundle(
-                Slot(Engine.ALU, "add", (16, 0, 5)),  # vcond lane 0 = 1, lanes 1..3 = 0
-                Slot(Engine.ALU, "add", (22, 3, 5)),  # vaddr lane 2 (s[20+2]) = 4
-            ),
-            _bundle(
-                Slot(Engine.FLOW, "vselect", (24, 16, 8, 12)),  # [10, 20, 20, 20]
-                Slot(Engine.LOAD, "load_lane", (28, 20, 2)),  # s[30] = mem[4] = 104
-            ),
-            _bundle(Slot(Engine.LOAD, "const", (6, 9))),  # indirect jump target = 9 (halt)
+            _bundle(Slot(Engine.ALU, "add", (16, 0, 5))),  # lane 0 = 1, lanes 1..3 = 0
+            _bundle(Slot(Engine.FLOW, "vselect", (24, 16, 8, 12))),
+            _bundle(Slot(Engine.FLOW, "halt")),
+        )
+    )
+    res = run_program(cfg, prog, [])
+    assert res.scratch[4] == 10
+    assert res.scratch[24:28] == [10, 20, 20, 20]
+
+
+def test_load_lane_and_jump_indirect() -> None:
+    cfg = compact_config()  # vlen=4
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (3, 4))),
+            _bundle(Slot(Engine.ALU, "add", (22, 3, 5))),  # vaddr lane 2 (s[20+2]) = 4
+            _bundle(Slot(Engine.LOAD, "load_lane", (28, 20, 2))),  # s[30] = mem[4]
+            _bundle(Slot(Engine.LOAD, "const", (6, 5))),
             _bundle(Slot(Engine.FLOW, "jump_indirect", (6,))),
             _bundle(Slot(Engine.FLOW, "halt")),
         )
     )
     res = run_program(cfg, prog, [100, 101, 102, 103, 104])
     assert res.halted is True
-    assert res.scratch[4] == 10
-    assert res.scratch[24:28] == [10, 20, 20, 20]
     assert res.scratch[30] == 104
 
 
 def test_conflicting_delayed_commit_raises() -> None:
     cfg = pipelined_config()  # LOAD latency = 2, ALU latency = 1
-    # Cycle 0: LOAD writes s[5] (ready at c=2)
-    # Cycle 1: ALU writes s[5] (ready at c=2) -> commit conflict at cycle 2!
     prog = Program(
         bundles=(
             _bundle(Slot(Engine.LOAD, "const", (5, 11))),

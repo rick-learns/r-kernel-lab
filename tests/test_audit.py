@@ -39,13 +39,14 @@ def test_static_audit_clean_and_utilization() -> None:
     report = audit_static(prog, cfg, AuditPolicy(allow_unwritten_scratch=False))
     assert report.ok is True
     assert report.unwritten_reads == frozenset()
+    assert report.unwritten_reads_exact is True
     assert report.same_bundle_read_old == ()
     assert report.jump_pcs == ()
     assert report.idle_slots[Engine.LOAD] == 2 * cfg.limit(Engine.LOAD) - 2
     assert report.ve_utilization > 0.0
 
 
-def test_static_audit_unwritten_reads_and_pipelined_latency() -> None:
+def test_static_audit_unwritten_reads_under_pipelined_latency() -> None:
     cfg = pipelined_config()  # LOAD latency = 2
     prog = Program(
         bundles=(
@@ -57,32 +58,46 @@ def test_static_audit_unwritten_reads_and_pipelined_latency() -> None:
     permissive = audit_static(prog, cfg)
     assert permissive.ok is True
     assert permissive.unwritten_reads == frozenset({0, 1})
+    assert permissive.unwritten_reads_exact is True
 
     strict = audit_static(prog, cfg, AuditPolicy(allow_unwritten_scratch=False))
     assert strict.ok is False
     assert any("unwritten" in msg for msg in strict.issues)
 
 
-def test_static_audit_read_old_jump_policy_and_double_write() -> None:
+def test_static_audit_marks_jump_unwritten_reads_inexact_and_enforces_jump_free() -> None:
     cfg = default_config()
     prog = Program(
         bundles=(
             _bundle(Slot(Engine.LOAD, "const", (0, 5))),
-            _bundle(Slot(Engine.ALU, "add", (0, 0, 0))),  # same-bundle scratch read-old
-            _bundle(Slot(Engine.FLOW, "cond_jump", (0, 3))),
+            _bundle(Slot(Engine.FLOW, "cond_jump", (0, 2))),
             _bundle(Slot(Engine.FLOW, "halt")),
         )
     )
-    report = audit_static(
-        prog,
-        cfg,
-        AuditPolicy(allow_read_old=False, require_jump_free=True),
-    )
+    report = audit_static(prog, cfg, AuditPolicy(require_jump_free=True))
     assert report.ok is False
-    assert report.jump_pcs == (2,)
-    assert report.same_bundle_read_old == ((1, frozenset({0})),)
-    assert len(report.issues) == 2
+    assert report.unwritten_reads_exact is False
+    assert report.jump_pcs == (1,)
+    assert any("jumps" in msg for msg in report.issues)
 
+
+def test_static_audit_detects_same_bundle_read_old() -> None:
+    cfg = default_config()
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (0, 5))),
+            _bundle(Slot(Engine.ALU, "add", (0, 0, 0))),
+            _bundle(Slot(Engine.FLOW, "halt")),
+        )
+    )
+    report = audit_static(prog, cfg, AuditPolicy(allow_read_old=False))
+    assert report.ok is False
+    assert report.same_bundle_read_old == ((1, frozenset({0})),)
+    assert any("read-old" in msg for msg in report.issues)
+
+
+def test_static_audit_propagates_double_write_validation_error() -> None:
+    cfg = default_config()
     bad = Program(
         bundles=(
             _bundle(
@@ -95,14 +110,14 @@ def test_static_audit_read_old_jump_policy_and_double_write() -> None:
         audit_static(bad, cfg)
 
 
-def test_runtime_audit_memory_double_write_fail_fast() -> None:
+def test_runtime_audit_memory_double_write_fail_fast_and_report() -> None:
     cfg = default_config()  # store limit = 2
     prog = Program(
         bundles=(
             _bundle(Slot(Engine.LOAD, "const", (0, 1)), Slot(Engine.LOAD, "const", (1, 9))),
             _bundle(
                 Slot(Engine.STORE, "store", (0, 1)),
-                Slot(Engine.STORE, "store", (0, 1)),  # same memory address 1 twice
+                Slot(Engine.STORE, "store", (0, 1)),
             ),
         )
     )
@@ -114,6 +129,7 @@ def test_runtime_audit_memory_double_write_fail_fast() -> None:
         run_program(cfg, prog, [0, 0], observer=auditor)
     report = auditor.report()
     assert report.ok is False
+    assert report.bundles_observed == 2
     assert report.mem_double_writes == 1
     assert report.violations[0].addresses == (1,)
 
@@ -124,9 +140,9 @@ def test_runtime_audit_read_old_toggle() -> None:
         bundles=(
             _bundle(Slot(Engine.LOAD, "const", (0, 1)), Slot(Engine.LOAD, "const", (1, 42))),
             _bundle(
-                Slot(Engine.ALU, "add", (1, 1, 0)),  # scratch read-old on s[1]
-                Slot(Engine.LOAD, "load", (2, 0)),  # mem read-old on mem[1]
-                Slot(Engine.STORE, "store", (0, 1)),  # writes mem[1]
+                Slot(Engine.ALU, "add", (1, 1, 0)),
+                Slot(Engine.LOAD, "load", (2, 0)),
+                Slot(Engine.STORE, "store", (0, 1)),
             ),
             _bundle(Slot(Engine.FLOW, "halt")),
         )
@@ -140,6 +156,7 @@ def test_runtime_audit_read_old_toggle() -> None:
     assert res.scratch[2] == 99
     assert res.memory[1] == 42
     assert allowed_report.ok is True
+    assert allowed_report.bundles_observed == 3
     assert allowed_report.mem_read_old_events == 1
     assert allowed_report.scratch_read_old_events == 1
 
@@ -156,7 +173,6 @@ def test_runtime_audit_read_old_toggle() -> None:
 
 def test_runtime_audit_write_only_region_violation() -> None:
     cfg = MachineConfig()
-    # mem[2] is designated write-only (sink): writing is fine, reading afterwards is fatal.
     prog = Program(
         bundles=(
             _bundle(Slot(Engine.LOAD, "const", (0, 2)), Slot(Engine.LOAD, "const", (1, 7))),

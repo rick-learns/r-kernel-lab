@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import subprocess
 import sys
@@ -13,10 +12,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from kernel_lab.audit import AuditPolicy
-from kernel_lab.isa import MachineConfig, Program, validate_program
-from kernel_lab.verify._sealed_worker import encode_config, evaluate_case
+from kernel_lab.audit import AuditPolicy, audit_static_validated
+from kernel_lab.isa import MachineConfig, Program, ValidatedProgram, validate_program
 from kernel_lab.verify.cases import CaseKind, TestCase
+from kernel_lab.verify.codec import (
+    config_digest,
+    encode_config,
+    encode_policy,
+    evaluate_case,
+    program_digest,
+)
 from kernel_lab.verify.scoring import CaseResult, ScoreSummary, score_results
 
 
@@ -26,18 +31,13 @@ class VerificationError(RuntimeError):
 
 @dataclass(frozen=True)
 class VerificationReport:
-    """Complete verification artifact: score summary, per-case outcomes, and content digest."""
+    """Complete verification artifact: score summary, per-case outcomes, and content digests."""
 
     summary: ScoreSummary
     case_results: tuple[CaseResult, ...]
     program_sha256: str
+    config_sha256: str
     isolated: bool
-
-
-def program_digest(program: Program) -> str:
-    """Compute a deterministic SHA-256 digest of a serialized Program."""
-    canonical = json.dumps(program.to_json_obj(), separators=(",", ":"), sort_keys=True)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _parse_case_result(raw: dict[str, Any]) -> CaseResult:
@@ -49,16 +49,6 @@ def _parse_case_result(raw: dict[str, Any]) -> CaseResult:
         error=None if raw["error"] is None else str(raw["error"]),
         mismatches=int(raw.get("mismatches", 0)),
     )
-
-
-def _encode_policy(policy: AuditPolicy | None) -> dict[str, bool] | None:
-    if policy is None:
-        return None
-    return {
-        "allow_read_old": policy.allow_read_old,
-        "allow_unwritten_scratch": policy.allow_unwritten_scratch,
-        "require_jump_free": policy.require_jump_free,
-    }
 
 
 def _run_sealed_chunk(
@@ -76,7 +66,7 @@ def _run_sealed_chunk(
     payload = {
         "config": config_json,
         "program": program_json,
-        "audit_policy": _encode_policy(audit_policy),
+        "audit_policy": encode_policy(audit_policy),
         "cases": [c.to_json_obj() for c in cases],
     }
     in_path.write_text(json.dumps(payload), encoding="utf-8")
@@ -133,8 +123,14 @@ class SealedRunner:
         self.timeout_seconds = timeout_seconds
         self.audit_policy = audit_policy
 
-    def run_cases(self, program: Program, cases: Sequence[TestCase]) -> list[CaseResult]:
-        """Execute all cases against a pre-validated program, preserving case order."""
+    def run_cases(
+        self,
+        validated: ValidatedProgram,
+        cases: Sequence[TestCase],
+    ) -> list[CaseResult]:
+        """Execute all cases against a ValidatedProgram, preserving case order."""
+        if validated.config != self.config:
+            raise ValueError("ValidatedProgram config does not match SealedRunner config")
         if not cases:
             return []
 
@@ -142,8 +138,7 @@ class SealedRunner:
             return [
                 _parse_case_result(
                     evaluate_case(
-                        program,
-                        self.config,
+                        validated,
                         case,
                         audit_policy=self.audit_policy,
                     )
@@ -151,7 +146,7 @@ class SealedRunner:
                 for case in cases
             ]
 
-        program_json = program.to_json_obj()
+        program_json = validated.program.to_json_obj()
         config_json = encode_config(self.config)
         n_workers = min(self.workers, len(cases))
         chunk_size = -(-len(cases) // n_workers)
@@ -199,11 +194,39 @@ def verify_program(
     workers: int = 1,
     timeout_seconds: float = 60.0,
     audit_policy: AuditPolicy | None = None,
-    score_all_cases_for_jumps: bool = False,
 ) -> VerificationReport:
-    """Validate, execute (sealed by default), and score a Program over a test suite."""
-    facts = validate_program(program, config)
-    digest = program_digest(program)
+    """Validate, audit (if requested), execute (sealed by default), and score a Program."""
+    validated = validate_program(program, config)
+    facts = validated.facts
+    p_digest = program_digest(program)
+    c_digest = config_digest(config)
+
+    if audit_policy is not None:
+        static_report = audit_static_validated(validated, policy=audit_policy)
+        if not static_report.ok:
+            mode = "fixed" if facts.jump_free else "worst-case-observed"
+            failed_summary = ScoreSummary(
+                verdict="failed",
+                jump_free=facts.jump_free,
+                score=None,
+                score_mode=mode,
+                total_cases=len(cases),
+                passed_cases=0,
+                failed_cases=len(cases),
+                random_distribution=None,
+                edge_cycles={},
+                forced_cycles={},
+                facts=facts,
+                failure_reason=f"static audit failed: {'; '.join(static_report.issues)}",
+            )
+            return VerificationReport(
+                summary=failed_summary,
+                case_results=(),
+                program_sha256=p_digest,
+                config_sha256=c_digest,
+                isolated=isolated,
+            )
+
     runner = SealedRunner(
         config,
         isolated=isolated,
@@ -211,16 +234,12 @@ def verify_program(
         timeout_seconds=timeout_seconds,
         audit_policy=audit_policy,
     )
-    results = runner.run_cases(program, cases)
-    summary = score_results(
-        results,
-        facts,
-        strict_static_match=True,
-        score_all_cases_for_jumps=score_all_cases_for_jumps,
-    )
+    results = runner.run_cases(validated, cases)
+    summary = score_results(results, facts, strict_static_match=True)
     return VerificationReport(
         summary=summary,
         case_results=tuple(results),
-        program_sha256=digest,
+        program_sha256=p_digest,
+        config_sha256=c_digest,
         isolated=isolated,
     )

@@ -7,12 +7,21 @@ import random
 import pytest
 
 from kernel_lab.audit import AuditPolicy
-from kernel_lab.isa import Bundle, Engine, Program, Slot, compact_config, default_config
+from kernel_lab.isa import (
+    Bundle,
+    Engine,
+    Program,
+    Slot,
+    compact_config,
+    default_config,
+    validate_program,
+)
 from kernel_lab.verify import (
     CaseKind,
     CaseResult,
     TestCase,
     compute_distribution,
+    config_digest,
     generate_suite,
     parse_forced_cases,
     program_digest,
@@ -72,30 +81,37 @@ def _make_vec_add_program() -> Program:
 
 def _make_sum_n_jump_program() -> Program:
     """Variable-iteration loop: mem[0] = n (1..8), sums mem[1..1+n) into mem[10]."""
-    # s[0]=ptr (1), s[1]=end (1+n), s[2]=acc (0), s[3]=val, s[4]=cond, s[5]=out_addr (10)
     return Program(
         bundles=(
-            _bundle(Slot(Engine.LOAD, "load", (1, 0))),  # pc=0: s[1] = mem[0] (n)
+            _bundle(Slot(Engine.LOAD, "load", (1, 0))),
             _bundle(
-                Slot(Engine.LOAD, "const", (0, 1)),  # pc=1: ptr = 1
-                Slot(Engine.FLOW, "add_imm", (1, 1, 1)),  # end = 1 + n
+                Slot(Engine.LOAD, "const", (0, 1)),
+                Slot(Engine.FLOW, "add_imm", (1, 1, 1)),
             ),
-            _bundle(Slot(Engine.LOAD, "const", (5, 10))),  # pc=2: out_addr = 10
+            _bundle(Slot(Engine.LOAD, "const", (5, 10))),
             _bundle(
-                Slot(Engine.LOAD, "load", (3, 0)),  # pc=3: val = mem[ptr]
-                Slot(Engine.FLOW, "add_imm", (0, 0, 1)),  # ptr += 1
+                Slot(Engine.LOAD, "load", (3, 0)),
+                Slot(Engine.FLOW, "add_imm", (0, 0, 1)),
             ),
             _bundle(
-                Slot(Engine.ALU, "add", (2, 2, 3)),  # pc=4: acc += val
-                Slot(Engine.ALU, "lt", (4, 0, 1)),  # cond = ptr < end
+                Slot(Engine.ALU, "add", (2, 2, 3)),
+                Slot(Engine.ALU, "lt", (4, 0, 1)),
             ),
-            _bundle(Slot(Engine.FLOW, "cond_jump_rel", (4, -3))),  # pc=5: loop to pc=3
-            _bundle(Slot(Engine.STORE, "store", (5, 2)), Slot(Engine.FLOW, "halt")),  # pc=6
+            _bundle(Slot(Engine.FLOW, "cond_jump_rel", (4, -3))),
+            _bundle(Slot(Engine.STORE, "store", (5, 2)), Slot(Engine.FLOW, "halt")),
         )
     )
 
 
-def test_case_serialization_suite_generation_and_forced_parsing() -> None:
+def _make_sum_case(name: str, kind: CaseKind, n: int) -> TestCase:
+    vals = list(range(1, n + 1))
+    mem = [n, *vals, *([0] * (10 - n))]
+    return TestCase(
+        name=name, kind=kind, memory=tuple(mem), output_offset=10, expected=(sum(vals),)
+    )
+
+
+def test_suite_generation_is_deterministic_and_leaves_global_rng_untouched() -> None:
     workload = VectorAddWorkload()
     random.seed(12345)
     before = random.random()
@@ -103,13 +119,15 @@ def test_case_serialization_suite_generation_and_forced_parsing() -> None:
 
     suite_a = generate_suite(workload, num_random=4, base_seed=99, include_edges=True)
     after = random.random()
-    assert before == after  # global RNG untouched
+    assert before == after
 
     suite_b = generate_suite(workload, num_random=4, base_seed=99, include_edges=True)
     assert suite_a == suite_b
     assert len(suite_a) == 6
     assert TestCase.from_json_obj(suite_a[0].to_json_obj()) == suite_a[0]
 
+
+def test_parse_forced_cases_valid_and_rejects_negative_word() -> None:
     forced = parse_forced_cases(
         [
             {
@@ -127,7 +145,7 @@ def test_case_serialization_suite_generation_and_forced_parsing() -> None:
         parse_forced_cases([{"name": "bad", "memory": [-1], "output_offset": 0, "expected": [0]}])
 
 
-def test_sealed_runner_jump_free_fixed_score_and_multiworker() -> None:
+def test_sealed_runner_jump_free_fixed_score_digests_and_multiworker() -> None:
     cfg = compact_config()
     prog = _make_vec_add_program()
     cases = generate_suite(VectorAddWorkload(), num_random=6, base_seed=7, include_edges=True)
@@ -140,25 +158,21 @@ def test_sealed_runner_jump_free_fixed_score_and_multiworker() -> None:
     assert report_1.summary.score_mode == "fixed"
     assert report_1.summary.score == 7
     assert report_1.program_sha256 == program_digest(prog)
+    assert report_1.config_sha256 == config_digest(cfg)
+    assert report_1.config_sha256 != config_digest(default_config())
     assert report_1.case_results == report_2.case_results
 
 
-def test_sealed_runner_jump_aware_worst_case_scoring() -> None:
+def test_sealed_runner_jump_aware_scores_worst_case_across_all_cases() -> None:
     cfg = compact_config()
     prog = _make_sum_n_jump_program()
 
-    def make_case(name: str, kind: CaseKind, n: int) -> TestCase:
-        vals = list(range(1, n + 1))
-        mem = [n, *vals, *([0] * (10 - n))]
-        return TestCase(
-            name=name, kind=kind, memory=tuple(mem), output_offset=10, expected=(sum(vals),)
-        )
-
     cases = [
-        make_case("r_small", CaseKind.RANDOM, 2),
-        make_case("r_mid", CaseKind.RANDOM, 4),
-        make_case("r_large", CaseKind.RANDOM, 6),
-        make_case("edge_max", CaseKind.EDGE, 8),
+        _make_sum_case("r_small", CaseKind.RANDOM, 2),
+        _make_sum_case("r_mid", CaseKind.RANDOM, 4),
+        _make_sum_case("r_large", CaseKind.RANDOM, 6),
+        _make_sum_case("edge_max", CaseKind.EDGE, 7),
+        _make_sum_case("forced_adversarial", CaseKind.FORCED, 8),
     ]
 
     report = verify_program(prog, cfg, cases, isolated=True)
@@ -166,32 +180,23 @@ def test_sealed_runner_jump_aware_worst_case_scoring() -> None:
     assert report.summary.jump_free is False
     assert report.summary.score_mode == "worst-case-observed"
     assert report.summary.random_distribution is not None
-    # Worst case over random cases is n=6 (edge n=8 verified and reported separately)
+
     expected_random_max = 3 + 6 * 3 + 1
-    expected_edge = 3 + 8 * 3 + 1
-    assert report.summary.score == expected_random_max
+    expected_edge = 3 + 7 * 3 + 1
+    expected_forced = 3 + 8 * 3 + 1
+    # Score is worst case across ALL cases (random + edge + forced), never random-only.
+    assert report.summary.score == expected_forced
     assert report.summary.random_distribution.minimum == 3 + 2 * 3 + 1
     assert report.summary.random_distribution.maximum == expected_random_max
     assert report.summary.edge_cycles == {"edge_max": expected_edge}
-
-    # With score_all_cases_for_jumps=True, edge case counts in worst-case score too
-    report_all = verify_program(
-        prog,
-        cfg,
-        cases,
-        isolated=False,
-        score_all_cases_for_jumps=True,
-    )
-    assert report_all.summary.score == expected_edge
+    assert report.summary.forced_cycles == {"forced_adversarial": expected_forced}
 
 
-def test_verify_detects_wrong_output_and_enforces_audit_policy() -> None:
+def test_verify_detects_wrong_output() -> None:
     cfg = default_config()
-    # Program intentionally writes wrong value into mem[1] and uses scratch read-old
     prog = Program(
         bundles=(
             _bundle(Slot(Engine.LOAD, "const", (0, 1)), Slot(Engine.LOAD, "const", (1, 5))),
-            _bundle(Slot(Engine.ALU, "add", (1, 1, 1))),  # s[1] = 10, uses scratch read-old
             _bundle(Slot(Engine.STORE, "store", (0, 1)), Slot(Engine.FLOW, "halt")),
         )
     )
@@ -202,32 +207,87 @@ def test_verify_detects_wrong_output_and_enforces_audit_policy() -> None:
         output_offset=1,
         expected=(99,),
     )
-    bad_report = verify_program(prog, cfg, [wrong_case], isolated=True)
-    assert bad_report.summary.accepted is False
-    assert bad_report.summary.score is None
-    assert bad_report.summary.failure_reason is not None
-    assert "wrong answer" in bad_report.summary.failure_reason
+    report = verify_program(prog, cfg, [wrong_case], isolated=True)
+    assert report.summary.accepted is False
+    assert report.summary.score is None
+    assert report.summary.failure_reason is not None
+    assert "wrong answer" in report.summary.failure_reason
 
-    right_case = TestCase(
-        name="right_out",
-        kind=CaseKind.RANDOM,
-        memory=(0, 0),
-        output_offset=1,
-        expected=(10,),
+
+def test_verify_enforces_allow_read_old_in_sealed_path() -> None:
+    cfg = default_config()
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (0, 1)), Slot(Engine.LOAD, "const", (1, 5))),
+            _bundle(Slot(Engine.ALU, "add", (1, 1, 1))),  # scratch read-old on s[1]
+            _bundle(Slot(Engine.STORE, "store", (0, 1)), Slot(Engine.FLOW, "halt")),
+        )
     )
-    strict_report = verify_program(
+    case = TestCase(
+        name="right_out", kind=CaseKind.RANDOM, memory=(0, 0), output_offset=1, expected=(10,)
+    )
+    report = verify_program(
         prog,
         cfg,
-        [right_case],
+        [case],
         isolated=True,
         audit_policy=AuditPolicy(allow_read_old=False),
     )
-    assert strict_report.summary.accepted is False
-    assert strict_report.summary.failure_reason is not None
-    assert "scratch-read-old" in strict_report.summary.failure_reason
+    assert report.summary.accepted is False
+    assert report.summary.failure_reason is not None
+    assert "read-old" in report.summary.failure_reason
 
 
-def test_distribution_and_score_results_edge_cases() -> None:
+def test_verify_enforces_allow_unwritten_scratch_in_sealed_path() -> None:
+    cfg = default_config()
+    # Reads unwritten s[2] (zero-initialized by machine, but disallowed by strict policy).
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (0, 1))),
+            _bundle(Slot(Engine.ALU, "add", (1, 2, 0))),  # s[2] never written
+            _bundle(Slot(Engine.STORE, "store", (0, 1)), Slot(Engine.FLOW, "halt")),
+        )
+    )
+    case = TestCase(
+        name="unwritten_ok_value",
+        kind=CaseKind.RANDOM,
+        memory=(0, 0),
+        output_offset=1,
+        expected=(1,),
+    )
+    permissive = verify_program(prog, cfg, [case], isolated=True)
+    assert permissive.summary.accepted is True
+
+    strict = verify_program(
+        prog,
+        cfg,
+        [case],
+        isolated=True,
+        audit_policy=AuditPolicy(allow_unwritten_scratch=False),
+    )
+    assert strict.summary.accepted is False
+    assert strict.summary.failure_reason is not None
+    assert "unwritten" in strict.summary.failure_reason
+
+
+def test_verify_enforces_require_jump_free_in_sealed_path() -> None:
+    cfg = compact_config()
+    prog = _make_sum_n_jump_program()
+    case = _make_sum_case("r_2", CaseKind.RANDOM, 2)
+
+    report = verify_program(
+        prog,
+        cfg,
+        [case],
+        isolated=True,
+        audit_policy=AuditPolicy(require_jump_free=True),
+    )
+    assert report.summary.accepted is False
+    assert report.summary.failure_reason is not None
+    assert "jumps" in report.summary.failure_reason
+
+
+def test_compute_distribution_stats() -> None:
     dist = compute_distribution([10, 20, 20, 30])
     assert dist.minimum == 10
     assert dist.median == 20.0
@@ -235,14 +295,12 @@ def test_distribution_and_score_results_edge_cases() -> None:
     assert dist.maximum == 30
     assert dist.histogram == {10: 1, 20: 2, 30: 1}
 
-    cfg = compact_config()
-    from kernel_lab.isa import validate_program
 
-    facts = validate_program(_make_vec_add_program(), cfg)
-    mismatched = [
-        CaseResult("a", CaseKind.RANDOM, True, cycles=99),
-    ]
-    summary = score_results(mismatched, facts, strict_static_match=True)
+def test_score_results_rejects_static_cycle_mismatch() -> None:
+    cfg = compact_config()
+    validated = validate_program(_make_vec_add_program(), cfg)
+    mismatched = [CaseResult("a", CaseKind.RANDOM, True, cycles=99)]
+    summary = score_results(mismatched, validated.facts, strict_static_match=True)
     assert summary.accepted is False
     assert summary.failure_reason is not None
     assert "static cycles" in summary.failure_reason
