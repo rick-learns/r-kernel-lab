@@ -2,13 +2,15 @@
 thread links, blocked host/project tokens, and blocked workload constants.
 
 Usage:
-    python scripts/scrub_check.py [root_dir]
+    python scripts/scrub_check.py [--git-log] [root_dir]
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import re
+import subprocess
 import sys
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -42,13 +44,15 @@ THREAD_LINK_RE = re.compile(
 
 HYPHEN_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 WORD_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
-INT_LITERAL_RE = re.compile(r"(?<![A-Za-z0-9_])(?:0[xX][0-9a-fA-F]+|\d{4,})(?![A-Za-z0-9_])")
+INT_LITERAL_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:0[xX][0-9a-fA-F][0-9a-fA-F_]*|\d[\d_]{3,})(?![A-Za-z0-9_])"
+)
 
-# Opaque 16-hex-char SHA-256 prefixes (domain-tagged as "tok:<lower>" or "int:<decimal>")
-# so the denylist contains no literal hostnames, external project names, or workload constants.
+# Opaque 16-hex-char SHA-256 prefixes (domain-tagged as "tok:<normalized>" with '-' and '_'
+# stripped and lowercased, or "int:<decimal>") so the denylist contains no literal hostnames,
+# external project names, or workload constants.
 BLOCKED_TOKEN_DIGESTS: frozenset[str] = frozenset(
     {
-        "0000000000000000",
         "0000000000000000",
         "0000000000000000",
         "0000000000000000",
@@ -75,7 +79,7 @@ BLOCKED_INT_DIGESTS: frozenset[str] = frozenset(
 
 @dataclass(frozen=True)
 class ScrubViolation:
-    """Single hygiene violation discovered in a repository file."""
+    """Single hygiene violation discovered in a repository file or commit message."""
 
     path: str
     line: int
@@ -83,9 +87,15 @@ class ScrubViolation:
     detail: str
 
 
+def normalize_token(value: str) -> str:
+    """Lowercase a token and strip hyphens/underscores so all spelling variants match."""
+    return re.sub(r"[-_]", "", value.lower())
+
+
 def digest(domain: str, value: str) -> str:
     """Return a short domain-tagged SHA-256 prefix."""
-    return hashlib.sha256(f"{domain}:{value}".encode()).hexdigest()[:16]
+    normalized = normalize_token(value) if domain == "tok" else value
+    return hashlib.sha256(f"{domain}:{normalized}".encode()).hexdigest()[:16]
 
 
 def scan_text(
@@ -116,11 +126,11 @@ def scan_text(
         seen_tokens: set[str] = set()
         for regex in (HYPHEN_TOKEN_RE, WORD_TOKEN_RE):
             for tok in regex.findall(line):
-                low = tok.lower()
-                if low in seen_tokens:
+                norm = normalize_token(tok)
+                if not norm or norm in seen_tokens:
                     continue
-                seen_tokens.add(low)
-                tok_hash = digest("tok", low)
+                seen_tokens.add(norm)
+                tok_hash = digest("tok", norm)
                 if tok_hash in blocked_tokens:
                     violations.append(
                         ScrubViolation(
@@ -133,8 +143,9 @@ def scan_text(
 
         seen_ints: set[int] = set()
         for raw in INT_LITERAL_RE.findall(line):
+            cleaned = raw.replace("_", "")
             try:
-                val = int(raw, 0)
+                val = int(cleaned, 0)
             except ValueError:
                 continue
             if val in seen_ints:
@@ -195,16 +206,58 @@ def scan_repository(
     return violations
 
 
+def scan_git_log(
+    root: Path,
+    *,
+    blocked_tokens: frozenset[str] = BLOCKED_TOKEN_DIGESTS,
+    blocked_ints: frozenset[str] = BLOCKED_INT_DIGESTS,
+) -> list[ScrubViolation]:
+    """Scan all reachable git commit messages under root."""
+    proc = subprocess.run(
+        ["git", "-C", str(root), "log", "--format=%H%x00%B%x1e"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    violations: list[ScrubViolation] = []
+    for entry in proc.stdout.split("\x1e"):
+        entry = entry.strip("\n")
+        if not entry or "\x00" not in entry:
+            continue
+        sha, body = entry.split("\x00", 1)
+        violations.extend(
+            scan_text(
+                body,
+                f"git-commit:{sha[:12]}",
+                blocked_tokens=blocked_tokens,
+                blocked_ints=blocked_ints,
+            )
+        )
+    return violations
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    root = Path(args[0]).resolve() if args else Path(__file__).resolve().parents[1]
+    parser = argparse.ArgumentParser(description="Run repository scrub hygiene checks.")
+    parser.add_argument("root", nargs="?", default=None, help="Repository root directory.")
+    parser.add_argument(
+        "--git-log",
+        action="store_true",
+        help="Also scan git commit messages via git log.",
+    )
+    parsed = parser.parse_args(argv)
+    root = Path(parsed.root).resolve() if parsed.root else Path(__file__).resolve().parents[1]
+
     violations = scan_repository(root)
+    if parsed.git_log:
+        violations.extend(scan_git_log(root))
+
     if violations:
         for v in violations:
             print(f"{v.path}:{v.line}: [{v.rule}] {v.detail}", file=sys.stderr)
         print(f"scrub_check failed: {len(violations)} violation(s)", file=sys.stderr)
         return 1
-    print(f"scrub_check passed: {root.name} is clean")
+    scope = "tree + git log" if parsed.git_log else "tree"
+    print(f"scrub_check passed ({scope}): {root.name} is clean")
     return 0
 
 

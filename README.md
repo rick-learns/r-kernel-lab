@@ -34,10 +34,11 @@ r-kernel-lab/
 ## Quickstart
 
 ```bash
-uv venv
-uv pip install -e ".[dev]"
-uv run python scripts/scrub_check.py
-uv run ruff check .
-uv run mypy src tests scripts
-uv run pytest
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+python scripts/scrub_check.py --git-log
+ruff check .
+mypy src tests scripts
+pytest
 ```

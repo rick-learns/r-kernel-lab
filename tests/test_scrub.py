@@ -23,16 +23,16 @@ def _load_scrub_module() -> ModuleType:
 scrub_check = _load_scrub_module()
 
 
-def test_repository_passes_scrub_check() -> None:
-    violations = scrub_check.scan_repository(REPO_ROOT)
-    assert violations == [], f"Unexpected scrub violations: {violations}"
+def test_repository_and_git_log_pass_scrub_check() -> None:
+    assert scrub_check.scan_repository(REPO_ROOT) == []
+    if (REPO_ROOT / ".git").exists():
+        assert scrub_check.scan_git_log(REPO_ROOT) == []
 
 
 def test_detects_home_paths() -> None:
     sample = "path = '/" + "home/alice/work'\nwin = 'C:\\\\" + "Users\\\\bob\\\\repo'\n"
     violations = scrub_check.scan_text(sample, "synthetic.py")
-    rules = [v.rule for v in violations]
-    assert rules == ["home-path", "home-path"]
+    assert [v.rule for v in violations] == ["home-path", "home-path"]
 
 
 def test_detects_non_example_emails_and_allows_rfc2606() -> None:
@@ -49,10 +49,16 @@ def test_detects_thread_links() -> None:
     assert [v.rule for v in violations] == ["thread-link"]
 
 
-def test_detects_blocked_token_and_constant_digests() -> None:
+def test_detects_normalized_tokens_and_digit_separated_constants() -> None:
     tok_digest = scrub_check.digest("tok", "secret-host-99")
     int_digest = scrub_check.digest("int", str(0xCAFEBABE))
-    sample = "host = 'SECRET-HOST-99'\nval_hex = 0xcafebabe\nval_dec = 3405691582\n"
+    sample = (
+        "a = 'SECRET-HOST-99'\n"
+        "b = 'secret_host_99'\n"
+        "c = 'SecretHost99'\n"
+        "val_hex = 0xCAFE_BABE\n"
+        "val_dec = 3_405_691_582\n"
+    )
     violations = scrub_check.scan_text(
         sample,
         "synthetic.py",
@@ -61,6 +67,8 @@ def test_detects_blocked_token_and_constant_digests() -> None:
     )
     assert [(v.line, v.rule) for v in violations] == [
         (1, "blocked-token"),
-        (2, "blocked-constant"),
-        (3, "blocked-constant"),
+        (2, "blocked-token"),
+        (3, "blocked-token"),
+        (4, "blocked-constant"),
+        (5, "blocked-constant"),
     ]
