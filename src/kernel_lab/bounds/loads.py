@@ -13,12 +13,8 @@ def load_bound(
     *,
     windows: ScheduleWindows | None = None,
 ) -> BoundResult:
-    """Compute the exact release/tail window lower bound on ``Engine.LOAD`` slots.
+    """Compute the exact ``Engine.LOAD`` release/tail window bound.
 
-    Theorem (sound for arbitrary positive engine latencies):
-        Every ``LOAD`` op ``i`` issues in ``[release[i], T - 1 - tail[i]]`` and at most
-        ``config.limit(Engine.LOAD)`` loads may issue per cycle. Maximizing
-        ``r0 + ceil(|{i in LOAD : release[i] >= r0, tail[i] >= q0}| / limit(LOAD)) + q0``
-        over all ``(r0, q0)`` yields a sound lower bound on schedule makespan ``T``.
+    See :func:`kernel_lab.bounds.common.exact_window_bound` for the theorem and assumptions.
     """
     return engine_window_bound(graph, config, Engine.LOAD, name="loads", windows=windows)

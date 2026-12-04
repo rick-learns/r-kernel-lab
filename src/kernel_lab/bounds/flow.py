@@ -13,12 +13,8 @@ def flow_bound(
     *,
     windows: ScheduleWindows | None = None,
 ) -> BoundResult:
-    """Compute the exact release/tail window lower bound on ``Engine.FLOW`` slots.
+    """Compute the exact ``Engine.FLOW`` release/tail window bound.
 
-    Theorem (sound for arbitrary positive engine latencies):
-        Every ``FLOW`` op ``i`` issues in ``[release[i], T - 1 - tail[i]]`` and at most
-        ``config.limit(Engine.FLOW)`` flow slots may issue per cycle. Maximizing
-        ``r0 + ceil(|{i in FLOW : release[i] >= r0, tail[i] >= q0}| / limit(FLOW)) + q0``
-        over all ``(r0, q0)`` yields a sound lower bound on schedule makespan ``T``.
+    See :func:`kernel_lab.bounds.common.exact_window_bound` for the theorem and assumptions.
     """
     return engine_window_bound(graph, config, Engine.FLOW, name="flow", windows=windows)

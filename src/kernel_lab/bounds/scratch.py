@@ -1,4 +1,4 @@
-"""Scratch-footprint and mandatory-liveness pressure bounds."""
+"""Scratch-footprint and value-level mandatory-liveness pressure bounds."""
 
 from __future__ import annotations
 
@@ -11,18 +11,30 @@ from kernel_lab.isa import MachineConfig, slot_footprint
 
 @dataclass(frozen=True)
 class ScratchBoundResult:
-    """Scratch-footprint statistics and sound scratch-pressure makespan bound.
+    """Scratch-footprint statistics and value-level mandatory-liveness makespan bound.
 
-    Theorem (sound for arbitrary positive engine latencies):
-        For any node ``u`` writing scratch word ``w`` with strict consumer(s) ``v`` reading ``w``,
-        in every valid schedule of makespan ``T <= H``:
+    Theorem (value-level mandatory liveness, sound for arbitrary positive latencies):
+        Treat each output word ``(u, w)`` written by node ``u`` and consumed by at least one
+        strict child ``v`` reading ``w`` as a distinct live value (1 word for a scalar output,
+        up to ``vlen`` words for a vector output). In any valid schedule of makespan ``T <= H``
+        that admits a register allocation into ``C = config.scratch_size`` physical scratch
+        words (without spilling or recomputation):
         - ``u`` commits at ``t[u] + L(u) <= (H - 1 - tail[u]) + L(u) = latest_commit(u, H)``;
-        - the last consumer issues at ``t[v] >= max_{v} release[v] = earliest_last_use(u, w)``.
-        Whenever ``latest_commit(u, H) <= earliest_last_use(u, w)``, word ``w`` is guaranteed
-        live throughout the closed interval ``[latest_commit(u, H), earliest_last_use(u, w)]``.
-        The peak count of distinct guaranteed-live words at any cycle ``c``, ``live(H)``, is
-        monotonically non-increasing in ``H``. If ``live(H) > config.scratch_size``, no valid
-        schedule of makespan ``<= H`` fits in scratch, so ``T >= H + 1``.
+        - the last consumer reads ``(u, w)`` at ``>= max_{v} release[v] = earliest_last_use(u, w)``.
+        Whenever ``latest_commit(u, H) <= earliest_last_use(u, w)``, the value ``(u, w)`` is
+        guaranteed live throughout the closed interval
+        ``[latest_commit(u, H), earliest_last_use(u, w)]`` and must occupy a dedicated word.
+        The peak simultaneously live value count ``live_values(H)`` is monotonically
+        non-increasing in ``H``. If ``live_values(H) > C``, no schedule of makespan ``<= H``
+        can fit in ``C`` scratch words, so ``T >= H + 1``.
+
+    Scope note:
+        - **Pre-allocation (virtual / SSA registers, or graphs with virtual addresses >= C):**
+          ``live_values(H) > C`` yields a non-trivial makespan lower bound ``T >= H + 1``.
+        - **Post-allocation (concrete addresses already in ``[0, C)`` with WAR/WAW edges):**
+          every valid schedule of the graph already uses ``<= allocated_words <= C`` words,
+          so ``lower_bound`` is ``0`` and this result serves as a footprint and live-value
+          pressure report.
     """
 
     bound: BoundResult
@@ -35,28 +47,27 @@ class ScratchBoundResult:
 
 
 def _mandatory_live_peak(
-    intervals: list[tuple[int, int, tuple[int, ...]]],
+    intervals: list[tuple[int, int, int]],
     horizon: int,
 ) -> tuple[int, int]:
-    """Return ``(peak_live_words, witness_cycle)`` for a candidate makespan horizon."""
-    # Each entry is (tail_minus_lat, earliest_last_use, words) where
-    # latest_commit = (horizon - 1) - tail_minus_lat.
-    events: list[tuple[int, int, tuple[int, ...]]] = []
-    for tail_minus_lat, last_use, words in intervals:
+    """Return ``(peak_live_value_words, witness_cycle)`` for a candidate makespan horizon."""
+    # Each descriptor is (tail_minus_lat, earliest_last_use, width_words) where
+    # latest_commit = (horizon - 1) - tail_minus_lat. Because each (producer, word) pair
+    # appears in at most one descriptor, active value counts simply sum widths.
+    events: list[tuple[int, int, int]] = []
+    for tail_minus_lat, last_use, width in intervals:
         start = (horizon - 1) - tail_minus_lat
         if start <= last_use:
-            events.append((start, 0, words))
-            events.append((last_use + 1, 1, words))
+            events.append((start, 0, width))
+            events.append((last_use + 1, 1, width))
 
     if not events:
         return 0, 0
 
-    # Sweep-line across event cycles; end events (kind=1) at cycle c remove before
-    # start events (kind=0) at cycle c add? Wait: closed interval [start, last_use]
-    # removes at last_use + 1, so at any cycle c all removals for intervals ending
-    # at c-1 occur before additions starting at c.
+    # Closed interval [start, last_use] removes at last_use + 1; process removals (kind=1)
+    # before additions (kind=0) at the same cycle boundary.
     events.sort(key=lambda e: (e[0], -e[1]))
-    active_counts: dict[int, int] = {}
+    active = 0
     peak = 0
     peak_cycle = 0
     idx = 0
@@ -64,20 +75,14 @@ def _mandatory_live_peak(
     while idx < n_ev:
         cycle = events[idx][0]
         while idx < n_ev and events[idx][0] == cycle:
-            _, kind, words = events[idx]
+            _, kind, width = events[idx]
             if kind == 1:
-                for w in words:
-                    cnt = active_counts.get(w, 0) - 1
-                    if cnt <= 0:
-                        active_counts.pop(w, None)
-                    else:
-                        active_counts[w] = cnt
+                active -= width
             else:
-                for w in words:
-                    active_counts[w] = active_counts.get(w, 0) + 1
+                active += width
             idx += 1
-        if len(active_counts) > peak:
-            peak = len(active_counts)
+        if active > peak:
+            peak = active
             peak_cycle = cycle
     return peak, peak_cycle
 
@@ -89,7 +94,7 @@ def scratch_bound(
     windows: ScheduleWindows | None = None,
     base_horizon: int | None = None,
 ) -> ScratchBoundResult:
-    """Compute scratch footprint metrics and mandatory-liveness makespan lower bound."""
+    """Compute scratch footprint metrics and value-level mandatory-liveness makespan bound."""
     win = windows if windows is not None else compute_windows(graph, config)
     all_words: set[int] = set()
     max_op_words = 0
@@ -101,8 +106,9 @@ def scratch_bound(
         if len(op_words) > max_op_words:
             max_op_words = len(op_words)
 
-    # Build per-node mandatory-liveness descriptors: (tail[u] - lat[u], max_consumer_release, words)
-    intervals: list[tuple[int, int, tuple[int, ...]]] = []
+    # Build per-value mandatory-liveness descriptors: (tail[u] - lat[u], last_use, word_count).
+    # Each (producer u, written word w) is counted once as a distinct value.
+    intervals: list[tuple[int, int, int]] = []
     for node in graph.nodes:
         u = node.node_id
         writes = footprints[u].writes
@@ -119,12 +125,12 @@ def scratch_bound(
                         word_last_use[w] = rel_v
         if not word_last_use:
             continue
-        by_last_use: dict[int, list[int]] = {}
-        for w, last_use in word_last_use.items():
-            by_last_use.setdefault(last_use, []).append(w)
+        by_last_use: dict[int, int] = {}
+        for last_use in word_last_use.values():
+            by_last_use[last_use] = by_last_use.get(last_use, 0) + 1
         tail_minus_lat = win.tail[u] - config.latency(node.engine)
-        for last_use, words in by_last_use.items():
-            intervals.append((tail_minus_lat, last_use, tuple(words)))
+        for last_use, word_count in by_last_use.items():
+            intervals.append((tail_minus_lat, last_use, word_count))
 
     horizon = max(win.critical_path_length, base_horizon or 0)
     peak_at_horizon, witness_cycle = _mandatory_live_peak(intervals, horizon)
@@ -132,12 +138,11 @@ def scratch_bound(
 
     lower_bound = 0
     if peak_at_horizon > cap:
-        # Since _mandatory_live_peak is monotonically non-increasing in H, binary search
-        # for the smallest H with peak <= cap.
+        # Exact closed-form upper bound: every interval (tml, last_use, width) becomes empty
+        # once (H - 1) - tml > last_use, i.e. H >= last_use + tml + 2, where peak == 0 <= cap.
         lo = horizon + 1
-        hi = horizon + max(1, win.critical_path_length)
-        while _mandatory_live_peak(intervals, hi)[0] > cap and hi < horizon + 10_000:
-            hi = horizon + (hi - horizon) * 2
+        hi = max(last_use + tml + 2 for tml, last_use, _ in intervals)
+        hi = max(hi, lo)
         while lo < hi:
             mid = (lo + hi) // 2
             if _mandatory_live_peak(intervals, mid)[0] > cap:
@@ -148,7 +153,7 @@ def scratch_bound(
 
     detail = (
         f"allocated={len(all_words)}/{cap}, max_op={max_op_words}, "
-        f"mandatory_live@{horizon}={peak_at_horizon}"
+        f"mandatory_live_values@{horizon}={peak_at_horizon}"
     )
     if lower_bound > 0:
         detail += f" -> scratch pressure requires T>={lower_bound}"

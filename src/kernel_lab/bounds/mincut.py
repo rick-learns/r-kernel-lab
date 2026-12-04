@@ -1,4 +1,4 @@
-"""Two-sided s-t min-cut lower bound using exact integer Dinic max-flow."""
+"""Two-sided s-t min-cut lower bound using iterative exact integer Dinic max-flow."""
 
 from __future__ import annotations
 
@@ -8,24 +8,24 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from kernel_lab.bounds.common import BoundResult
-from kernel_lab.graph import OpGraph, OpNode, strict_descendants
+from kernel_lab.graph import OpGraph, OpNode, ScheduleWindows, compute_windows, strict_descendants
 from kernel_lab.isa import Engine, MachineConfig
 
 
 class _Dinic:
-    """Compact, deterministic pure-Python Dinic max-flow solver for integer capacities."""
+    """Iterative, deterministic pure-Python Dinic max-flow solver for integer capacities."""
 
     def __init__(self, num_nodes: int) -> None:
         self.n = num_nodes
         self.adj: list[list[list[int]]] = [[] for _ in range(num_nodes)]
 
-    def add_edge(self, u: int, v: int, cap: int) -> None:
-        if cap <= 0:
-            return
+    def add_edge(self, u: int, v: int, cap: int) -> tuple[list[int], list[int]]:
+        """Add a directed edge ``u -> v`` with capacity ``cap`` and return ``(fwd, rev)``."""
         fwd = [v, cap, len(self.adj[v])]
         rev = [u, 0, len(self.adj[u])]
         self.adj[u].append(fwd)
         self.adj[v].append(rev)
+        return fwd, rev
 
     def max_flow(self, source: int, sink: int) -> int:
         flow = 0
@@ -48,34 +48,100 @@ class _Dinic:
 
             it = [0] * self.n
             while True:
-                pushed = self._dfs(source, sink, 1 << 62, level, it)
+                pushed = self._dfs_iter(source, sink, level, it)
                 if pushed == 0:
                     break
                 flow += pushed
         return flow
 
-    def _dfs(
+    def _dfs_iter(
         self,
-        u: int,
+        source: int,
         sink: int,
-        pushed: int,
         level: list[int],
         it: list[int],
     ) -> int:
-        if u == sink:
-            return pushed
-        edges = self.adj[u]
-        while it[u] < len(edges):
-            edge = edges[it[u]]
-            v, cap, rev_idx = edge
-            if cap > 0 and level[v] == level[u] + 1:
-                tr = self._dfs(v, sink, min(pushed, cap), level, it)
-                if tr > 0:
-                    edge[1] -= tr
-                    self.adj[v][rev_idx][1] += tr
-                    return tr
-            it[u] += 1
+        """Iterative blocking-flow augmenting-path search (safe for arbitrarily deep DAGs)."""
+        path_nodes: list[int] = [source]
+        path_edges: list[list[int]] = []
+        path_caps: list[int] = [1 << 62]
+
+        while path_nodes:
+            u = path_nodes[-1]
+            if u == sink:
+                pushed = path_caps[-1]
+                for edge in path_edges:
+                    edge[1] -= pushed
+                    v = edge[0]
+                    rev_idx = edge[2]
+                    self.adj[v][rev_idx][1] += pushed
+                return pushed
+
+            edges = self.adj[u]
+            advanced = False
+            while it[u] < len(edges):
+                edge = edges[it[u]]
+                v, cap, _ = edge
+                if cap > 0 and level[v] == level[u] + 1:
+                    path_nodes.append(v)
+                    path_edges.append(edge)
+                    path_caps.append(min(path_caps[-1], cap))
+                    advanced = True
+                    break
+                it[u] += 1
+
+            if not advanced:
+                level[u] = -1
+                path_nodes.pop()
+                if path_edges:
+                    path_edges.pop()
+                    path_caps.pop()
+                    it[path_nodes[-1]] += 1
         return 0
+
+
+class _PivotCutNetwork:
+    """Reusable Dinic cut network for one pivot, resetting capacities without rebuilding edges."""
+
+    def __init__(self, graph: OpGraph, pivot: int, strict_desc: frozenset[int]) -> None:
+        n = len(graph)
+        self.n = n
+        self.source = n
+        self.sink = n + 1
+        self.strict_desc = strict_desc
+        self.dinic = _Dinic(n + 2)
+        self._inf_edges: list[tuple[list[int], list[int]]] = []
+        self._src_cost_edges: list[tuple[int, list[int], list[int]]] = []
+        self._snk_cost_edges: list[tuple[int, list[int], list[int]]] = []
+
+        for i in range(n):
+            if i == pivot:
+                self._inf_edges.append(self.dinic.add_edge(self.source, i, 0))
+            elif i in strict_desc:
+                self._inf_edges.append(self.dinic.add_edge(i, self.sink, 0))
+            if i not in strict_desc:
+                fwd, rev = self.dinic.add_edge(self.source, i, 0)
+                self._src_cost_edges.append((i, fwd, rev))
+            fwd, rev = self.dinic.add_edge(i, self.sink, 0)
+            self._snk_cost_edges.append((i, fwd, rev))
+            for p in graph.all_parents(i):
+                self._inf_edges.append(self.dinic.add_edge(i, p, 0))
+
+    def solve(self, cost_b: list[int], cost_a: list[int]) -> int:
+        """Reset capacities for ``(cost_b, cost_a)`` and return the exact cut numerator."""
+        inf_cap = sum(cost_b) + sum(cost_a) + 1
+        for fwd, rev in self._inf_edges:
+            fwd[1] = inf_cap
+            rev[1] = 0
+        for i, fwd, rev in self._src_cost_edges:
+            fwd[1] = cost_a[i]
+            rev[1] = 0
+        for i, fwd, rev in self._snk_cost_edges:
+            fwd[1] = cost_b[i]
+            rev[1] = 0
+
+        forced_after = sum(cost_a[i] for i in self.strict_desc)
+        return self.dinic.max_flow(self.source, self.sink) + forced_after
 
 
 @dataclass(frozen=True)
@@ -129,64 +195,57 @@ def _default_resources(graph: OpGraph, config: MachineConfig) -> list[_ResourceM
     return resources
 
 
-def _solve_cut_for_pivot(
+def _select_pivots(
     graph: OpGraph,
-    config: MachineConfig,
-    pivot: int,
-    strict_desc: frozenset[int],
-    r1: _ResourceMetric,
-    r2: _ResourceMetric,
-    a_num: int,
-    b_num: int,
-    grid_den: int,
-) -> tuple[int, int]:
-    """Return ``(cut_numerator, denominator)`` so ``T >= cut_numerator / denominator``."""
+    windows: ScheduleWindows,
+    max_pivots: int,
+) -> list[int]:
+    """Select up to ``max_pivots`` nodes spread evenly across distinct release levels."""
     n = len(graph)
-    lcm_cap = math.lcm(r1.capacity, r2.capacity)
-    scale1 = lcm_cap // r1.capacity
-    scale2 = lcm_cap // r2.capacity
-    denom = grid_den * lcm_cap
-
-    w1 = [r1.weight(node, config) for node in graph.nodes]
-    w2 = [r2.weight(node, config) for node in graph.nodes]
-
-    cost_b = [a_num * w1[i] * scale1 + (grid_den - a_num) * w2[i] * scale2 for i in range(n)]
-    cost_a = [b_num * w1[i] * scale1 + (grid_den - b_num) * w2[i] * scale2 for i in range(n)]
-
-    inf_cap = sum(cost_b) + sum(cost_a) + 1
-    source, sink = n, n + 1
-    dinic = _Dinic(n + 2)
-
-    forced_after_cost = 0
-    for i in range(n):
-        if i == pivot:
-            dinic.add_edge(source, i, inf_cap)
-        elif i in strict_desc:
-            dinic.add_edge(i, sink, inf_cap)
-            forced_after_cost += cost_a[i]
-        if i not in strict_desc and cost_a[i] > 0:
-            dinic.add_edge(source, i, cost_a[i])
-        if cost_b[i] > 0:
-            dinic.add_edge(i, sink, cost_b[i])
-        for p in graph.all_parents(i):
-            dinic.add_edge(i, p, inf_cap)
-
-    total_num = dinic.max_flow(source, sink) + forced_after_cost
-    return total_num, denom
-
-
-def _select_pivots(graph: OpGraph, max_pivots: int) -> list[int]:
-    n = len(graph)
+    if max_pivots < 1:
+        raise ValueError(f"max_pivots must be >= 1, got {max_pivots}")
     if n <= max_pivots:
         return list(range(n))
-    step = max(1, n // max_pivots)
-    return list(range(0, n, step))[:max_pivots]
+
+    by_release: dict[int, list[int]] = {}
+    for node_id in range(n):
+        by_release.setdefault(windows.release[node_id], []).append(node_id)
+
+    levels = sorted(by_release)
+    selected: list[int] = []
+    if len(levels) >= max_pivots:
+        # Spread one pivot per evenly spaced release level from earliest to latest.
+        if max_pivots == 1:
+            return [by_release[levels[0]][0]]
+        last_idx = len(levels) - 1
+        for k in range(max_pivots):
+            lvl_idx = (k * last_idx) // (max_pivots - 1)
+            selected.append(by_release[levels[lvl_idx]][0])
+        return selected
+
+    # Fewer distinct release levels than max_pivots: round-robin across all levels.
+    offsets = {lvl: 0 for lvl in levels}
+    while len(selected) < max_pivots:
+        added = False
+        for lvl in levels:
+            bucket = by_release[lvl]
+            pos = offsets[lvl]
+            if pos < len(bucket):
+                selected.append(bucket[pos])
+                offsets[lvl] = pos + 1
+                added = True
+                if len(selected) >= max_pivots:
+                    break
+        if not added:
+            break
+    return selected
 
 
 def two_sided_cut_bound(
     graph: OpGraph,
     config: MachineConfig,
     *,
+    windows: ScheduleWindows | None = None,
     pivots: Sequence[int] | None = None,
     max_pivots: int = 48,
     grid_den: int = 4,
@@ -207,12 +266,19 @@ def two_sided_cut_bound(
             ``sum_{i in A} (b * w1(i)/C1 + (1-b) * w2(i)/C2) <= T - (t[x] + 1)``
         Summing eliminates ``t[x] + 1``:
             ``T >= min_{valid (B, A)} [ cost_B(B) + cost_A(A) ]``.
-        This minimum over ancestor-closed cuts is solved exactly by integer max-flow / min-cut
-        with no additive constants or workload-specific offsets, and rounded up with ``ceil``.
+        This minimum over ancestor-closed cuts is solved exactly by iterative integer Dinic
+        max-flow with no additive constants or workload-specific offsets, and rounded up with
+        ``ceil``.
+
+    Cost note:
+        Reuses the dependency-closure network once per pivot and runs up to
+        ``len(pivots) * C(active_resources, 2) * grid_den * (grid_den + 1)`` max-flow solves
+        in pure Python (on large graphs, lower ``max_pivots`` or ``grid_den`` to bound runtime).
     """
     if grid_den < 1:
         raise ValueError(f"grid_den must be >= 1, got {grid_den}")
-    if len(graph) == 0:
+    n = len(graph)
+    if n == 0:
         return BoundResult(name="mincut", lower_bound=0, detail="empty graph")
 
     resources = _default_resources(graph, config)
@@ -224,14 +290,17 @@ def two_sided_cut_bound(
             witness={"active_resources": len(resources)},
         )
 
+    win = windows if windows is not None else compute_windows(graph, config)
     chosen_pivots = (
-        list(pivots) if pivots is not None else _select_pivots(graph, max_pivots=max_pivots)
+        list(pivots) if pivots is not None else _select_pivots(graph, win, max_pivots=max_pivots)
     )
-    weight_pairs: list[tuple[int, int]] = []
-    for a_num in range(grid_den + 1):
-        for b_num in range(grid_den + 1):
-            if a_num != b_num:
-                weight_pairs.append((a_num, b_num))
+    weight_pairs: list[tuple[int, int]] = [
+        (a_num, b_num)
+        for a_num in range(grid_den + 1)
+        for b_num in range(grid_den + 1)
+        if a_num != b_num
+    ]
+    resource_weights = [[r.weight(node, config) for node in graph.nodes] for r in resources]
 
     best_cycles = 0
     best_rational = 0.0
@@ -239,23 +308,29 @@ def two_sided_cut_bound(
 
     for pivot in chosen_pivots:
         s_desc = strict_descendants(graph, pivot)
+        network = _PivotCutNetwork(graph, pivot, s_desc)
+
         for idx1 in range(len(resources)):
+            r1 = resources[idx1]
+            w1 = resource_weights[idx1]
             for idx2 in range(idx1 + 1, len(resources)):
-                r1, r2 = resources[idx1], resources[idx2]
+                r2 = resources[idx2]
+                w2 = resource_weights[idx2]
+                lcm_cap = math.lcm(r1.capacity, r2.capacity)
+                scale1 = lcm_cap // r1.capacity
+                scale2 = lcm_cap // r2.capacity
+                denom = grid_den * lcm_cap
+                scaled1 = [w * scale1 for w in w1]
+                scaled2 = [w * scale2 for w in w2]
+
                 for a_num, b_num in weight_pairs:
-                    num, den = _solve_cut_for_pivot(
-                        graph,
-                        config,
-                        pivot,
-                        s_desc,
-                        r1,
-                        r2,
-                        a_num,
-                        b_num,
-                        grid_den,
-                    )
-                    cycles = (num + den - 1) // den
-                    frac = num / den
+                    a_comp = grid_den - a_num
+                    b_comp = grid_den - b_num
+                    cost_b = [a_num * scaled1[i] + a_comp * scaled2[i] for i in range(n)]
+                    cost_a = [b_num * scaled1[i] + b_comp * scaled2[i] for i in range(n)]
+                    num = network.solve(cost_b, cost_a)
+                    cycles = (num + denom - 1) // denom
+                    frac = num / denom
                     if cycles > best_cycles or (cycles == best_cycles and frac > best_rational):
                         best_cycles = cycles
                         best_rational = frac

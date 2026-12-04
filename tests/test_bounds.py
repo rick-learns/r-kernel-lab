@@ -16,11 +16,26 @@ from kernel_lab.bounds import (
     ve_bound,
 )
 from kernel_lab.graph import OpGraph, OpGraphBuilder, compute_windows, op_completion_duration
-from kernel_lab.isa import Engine, MachineConfig, Slot, compact_config, pipelined_config
+from kernel_lab.isa import (
+    Engine,
+    MachineConfig,
+    Slot,
+    compact_config,
+    pipelined_config,
+    slot_footprint,
+)
 
 
-def optimal_makespan_bruteforce(graph: OpGraph, config: MachineConfig) -> int:
-    """Exact branch-and-bound optimal schedule length for tiny DAGs (soundness oracle)."""
+def optimal_makespan_bruteforce(
+    graph: OpGraph,
+    config: MachineConfig,
+    *,
+    allow_scalarize: bool = False,
+) -> int:
+    """Exact branch-and-bound optimal schedule length for tiny DAGs (independent oracle).
+
+    Prunes solely with ``best_t - dur`` (never uses ``compute_windows`` / ``tail`` under test).
+    """
     n = len(graph)
     if n == 0:
         return 0
@@ -29,7 +44,9 @@ def optimal_makespan_bruteforce(graph: OpGraph, config: MachineConfig) -> int:
     durations = [op_completion_duration(graph[i].slot, config) for i in range(n)]
     latencies = [config.latency(graph[i].engine) for i in range(n)]
     limits = {eng: config.limit(eng) for eng in Engine}
-    windows = compute_windows(graph, config)
+    vlen = config.vlen
+    alu_lat = config.latency(Engine.ALU)
+    can_scal_cfg = allow_scalarize and limits[Engine.ALU] >= vlen
 
     # Greedy topological list schedule gives a valid initial upper bound.
     usage: dict[tuple[int, Engine], int] = {}
@@ -49,8 +66,8 @@ def optimal_makespan_bruteforce(graph: OpGraph, config: MachineConfig) -> int:
         usage[(c, node.engine)] = usage.get((c, node.engine), 0) + 1
         best_t = max(best_t, c + durations[u])
 
-    # Exact DFS with release/tail pruning to find the true optimal makespan.
     assigned = [-1] * n
+    chosen_lat = [0] * n
     cycle_usage: dict[tuple[int, Engine], int] = {}
 
     def dfs(pos: int, cur_makespan: int) -> None:
@@ -64,15 +81,95 @@ def optimal_makespan_bruteforce(graph: OpGraph, config: MachineConfig) -> int:
         node = graph[u]
         earliest = 0
         for p in node.strict_deps:
-            earliest = max(earliest, assigned[p] + latencies[p])
+            earliest = max(earliest, assigned[p] + chosen_lat[p])
         for p in node.weak_deps:
             earliest = max(earliest, assigned[p])
 
-        latest = best_t - 1 - windows.tail[u]
         eng = node.engine
         cap = limits[eng]
         dur = durations[u]
+        lat = latencies[u]
+        latest = best_t - dur
         for c in range(earliest, latest + 1):
+            # Option 1: issue on native engine
+            used = cycle_usage.get((c, eng), 0)
+            if used < cap:
+                assigned[u] = c
+                chosen_lat[u] = lat
+                cycle_usage[(c, eng)] = used + 1
+                dfs(pos + 1, max(cur_makespan, c + dur))
+                cycle_usage[(c, eng)] = used
+                assigned[u] = -1
+
+            # Option 2: scalarize flexible VALU op onto vlen ALU slots
+            if can_scal_cfg and eng is Engine.VALU and node.flexible:
+                alu_used = cycle_usage.get((c, Engine.ALU), 0)
+                if alu_used + vlen <= limits[Engine.ALU] and c + alu_lat < best_t:
+                    assigned[u] = c
+                    chosen_lat[u] = alu_lat
+                    cycle_usage[(c, Engine.ALU)] = alu_used + vlen
+                    dfs(pos + 1, max(cur_makespan, c + alu_lat))
+                    cycle_usage[(c, Engine.ALU)] = alu_used
+                    assigned[u] = -1
+
+    dfs(0, 0)
+    return best_t
+
+
+def _optimal_makespan_with_scratch_limit(graph: OpGraph, config: MachineConfig) -> int:
+    """Exact branch-and-bound optimal makespan subject to peak live value words <= scratch_size."""
+    n = len(graph)
+    order = list(graph.topo_order)
+    durations = [op_completion_duration(graph[i].slot, config) for i in range(n)]
+    latencies = [config.latency(graph[i].engine) for i in range(n)]
+    limits = {eng: config.limit(eng) for eng in Engine}
+    footprints = [slot_footprint(graph[i].slot, config) for i in range(n)]
+
+    # For each node u, map each written word w to its strict consumer node IDs reading w.
+    consumers_by_node: list[list[tuple[int, ...]]] = []
+    for u in range(n):
+        word_consumers: list[tuple[int, ...]] = []
+        for w in footprints[u].writes:
+            cs = tuple(v for v in graph.strict_children(u) if w in footprints[v].reads)
+            if cs:
+                word_consumers.append(cs)
+        consumers_by_node.append(word_consumers)
+
+    def peak_live_values(sched: list[int], horizon: int) -> int:
+        live = [0] * (horizon + 2)
+        for u in range(n):
+            commit = sched[u] + latencies[u]
+            for cs in consumers_by_node[u]:
+                last_use = max(sched[v] for v in cs)
+                for c in range(commit, last_use + 1):
+                    if c < len(live):
+                        live[c] += 1
+        return max(live, default=0)
+
+    # Upper bound: sequential execution (at most max live across serial order, or generous bound).
+    best_t = sum(durations) + 1
+    assigned = [-1] * n
+    cycle_usage: dict[tuple[int, Engine], int] = {}
+
+    def dfs(pos: int, cur_makespan: int) -> None:
+        nonlocal best_t
+        if cur_makespan >= best_t:
+            return
+        if pos == n:
+            if peak_live_values(assigned, cur_makespan) <= config.scratch_size:
+                best_t = cur_makespan
+            return
+        u = order[pos]
+        node = graph[u]
+        earliest = 0
+        for p in node.strict_deps:
+            earliest = max(earliest, assigned[p] + latencies[p])
+        for p in node.weak_deps:
+            earliest = max(earliest, assigned[p])
+        eng = node.engine
+        cap = limits[eng]
+        dur = durations[u]
+        for c in range(earliest, best_t - dur + 1):
             used = cycle_usage.get((c, eng), 0)
             if used >= cap:
                 continue
@@ -175,18 +272,72 @@ def test_all_bounds_sound_by_bruteforce_pipelined_latency(seed: int) -> None:
     )
     graph = _random_tiny_dag(1000 + seed, n_nodes=7, config=cfg)
     t_opt = optimal_makespan_bruteforce(graph, cfg)
-    report = compute_all_bounds(graph, cfg, include_mincut=True)
+    report = compute_all_bounds(graph, cfg, include_mincut=True, respect_flexibility=False)
 
     assert report.overall_bound <= t_opt
     for b in report.all_bounds():
         assert b.lower_bound <= t_opt, f"{b.name} ({b.lower_bound}) > optimal ({t_opt})"
 
 
+@pytest.mark.parametrize("alu_lat", [1, 2])
+@pytest.mark.parametrize("seed", range(8))
+def test_bounds_sound_under_scalarization_by_bruteforce(alu_lat: int, seed: int) -> None:
+    # latency(ALU) >= latency(VALU) == 1, ALU limit >= vlen so scalarization is active.
+    cfg = MachineConfig(
+        name=f"tiny-scal-alu{alu_lat}",
+        vlen=2,
+        scratch_size=128,
+        slot_limits={
+            Engine.ALU: 2,
+            Engine.VALU: 1,
+            Engine.LOAD: 1,
+            Engine.STORE: 1,
+            Engine.FLOW: 1,
+        },
+        latencies={
+            Engine.ALU: alu_lat,
+            Engine.VALU: 1,
+            Engine.LOAD: 1,
+            Engine.STORE: 1,
+            Engine.FLOW: 1,
+        },
+    )
+    graph = _random_tiny_dag(2000 + seed, n_nodes=7, config=cfg)
+    t_opt = optimal_makespan_bruteforce(graph, cfg, allow_scalarize=True)
+    report = compute_all_bounds(graph, cfg, include_mincut=True, respect_flexibility=True)
+
+    assert report.overall_bound <= t_opt
+    for b in report.all_bounds():
+        assert b.lower_bound <= t_opt, f"{b.name} ({b.lower_bound}) > optimal ({t_opt})"
+
+
+def test_ve_bound_respect_flexibility_rejects_faster_alu() -> None:
+    cfg = MachineConfig(
+        name="faster-alu",
+        vlen=4,
+        scratch_size=128,
+        latencies={
+            Engine.ALU: 1,
+            Engine.VALU: 2,
+            Engine.LOAD: 1,
+            Engine.STORE: 1,
+            Engine.FLOW: 1,
+        },
+    )
+    b = OpGraphBuilder()
+    b.add(Slot(Engine.VALU, "add", (0, 4, 8)), flexible=True)
+    g = b.build()
+
+    with pytest.raises(ValueError, match="latency\\(ALU\\) >= latency\\(VALU\\)"):
+        ve_bound(g, cfg, respect_flexibility=True)
+    with pytest.raises(ValueError, match="latency\\(ALU\\) >= latency\\(VALU\\)"):
+        compute_all_bounds(g, cfg, respect_flexibility=True)
+    # Non-flexible mode remains valid for arbitrary latencies.
+    assert ve_bound(g, cfg, respect_flexibility=False).lower_bound == 2
+
+
 def test_load_window_bound_beats_naive_count_and_critical_path() -> None:
     cfg = compact_config()  # load limit = 1
-    # Chain of 2 ALU ops -> 4 parallel LOADs -> chain of 2 ALU ops:
-    # release of all 4 LOADs = 2, tail of all 4 LOADs = 2.
-    # Critical path = 2 + 1 + 2 = 5, naive load floor = 4, but window = 2 + 4/1 + 2 = 8!
     b = OpGraphBuilder()
     a0 = b.add(Slot(Engine.ALU, "add", (0, 0, 0)))
     a1 = b.add(Slot(Engine.ALU, "add", (1, 0, 0)), strict_deps=(a0,))
@@ -201,7 +352,6 @@ def test_load_window_bound_beats_naive_count_and_critical_path() -> None:
 
 
 def test_ve_bound_respects_flexibility_and_combines_alu_valu() -> None:
-    # vlen=4, valu=1, alu=4 => VE capacity = 8 lanes/cycle (= 2.0 VE/cycle)
     cfg = MachineConfig(
         name="flex-test",
         vlen=4,
@@ -219,37 +369,16 @@ def test_ve_bound_respects_flexibility_and_combines_alu_valu() -> None:
         b.add(Slot(Engine.VALU, "add", (i * 4, 0, 4)), flexible=True)
     g = b.build()
 
-    # With flexibility respected, 4 flexible VALU ops = 16 lanes / 8 lanes per cycle = 2 cycles
     flex_res = ve_bound(g, cfg, respect_flexibility=True)
     assert flex_res.lower_bound == 2
+    assert flex_res.lower_bound == optimal_makespan_bruteforce(g, cfg, allow_scalarize=True)
 
-    # Without flexibility, 4 VALU ops on 1 VALU slot/cycle = 4 cycles
     rigid_res = ve_bound(g, cfg, respect_flexibility=False)
     assert rigid_res.lower_bound == 4
+    assert rigid_res.lower_bound == optimal_makespan_bruteforce(g, cfg, allow_scalarize=False)
 
 
 def test_two_sided_mincut_beats_cp_and_single_engine_bounds() -> None:
-    # Two-phase bottleneck:
-    # Phase 1: 4 independent LOADs (limit=1 -> 4 cycles) feeding a single pivot ALU op.
-    # Phase 2: 4 independent rigid VALU ops (limit=1 -> 4 cycles, alu=0 so VE cap = 4 lanes).
-    # Single-engine bounds: loads = 4 + tail(2) = 6, ve = release(2) + 4 = 6, CP = 3.
-    # Wait: make Phase 1 feed directly into Phase 2 via pivot, with zero extra ops:
-    # 4 LOADs -> pivot FLOW -> 4 VALU ops:
-    # load window: r=0, tail=2 -> 0 + 4 + 2 = 6; ve window: r=2, tail=0 -> 2 + 4 + 0 = 6.
-    # Now add 1 independent LOAD and 1 independent VALU? No: give 4 LOADs + 4 VALU where
-    # each LOAD feeds a chain? Even simpler:
-    # 4 LOADs (no deps) -> pivot -> 4 VALUs (dep on pivot).
-    # Wait: for 4 LOADs -> pivot (FLOW) -> 4 VALUs:
-    # Optimal schedule: cycles 0..3 = 4 LOADs, cycle 4 = pivot, cycles 5..8 = 4 VALUs -> T_opt = 9!
-    # Look at single-engine windows:
-    # - loads: release=0, tail=2 -> 0 + 4 + 2 = 6
-    # - ve: release=2, tail=0 -> 2 + 4 + 0 = 6
-    # - flow: release=1, tail=1 -> 1 + 1 + 1 = 3
-    # - CP: 3
-    # Look at two-sided min-cut at pivot (a=1 LOAD before, b=0 VE after):
-    # All 4 LOADs are ancestors of pivot => MUST be in B (cost = 4/1 = 4).
-    # All 4 VALUs are strict descendants of pivot => MUST be in A (cost = 4/1 = 4).
-    # Min-cut = 4 + 4 = 8, strictly beating EVERY single-engine bound (6) and CP (3)!
     cfg = MachineConfig(
         name="two-phase",
         vlen=4,
@@ -269,7 +398,7 @@ def test_two_sided_mincut_beats_cp_and_single_engine_bounds() -> None:
         b.add(Slot(Engine.VALU, "vbroadcast", (16 + i * 4, 10)), strict_deps=(piv,))
     g = b.build()
 
-    report = compute_all_bounds(g, cfg, include_mincut=True)
+    report = compute_all_bounds(g, cfg, include_mincut=True, cut_grid_den=4)
     assert report.critical_path.lower_bound == 3
     assert report.loads.lower_bound == 6
     assert report.ve.lower_bound == 6
@@ -279,6 +408,22 @@ def test_two_sided_mincut_beats_cp_and_single_engine_bounds() -> None:
     assert report.overall_bound == 8
     assert "mincut" in report.binding
     assert report.overall_bound <= optimal_makespan_bruteforce(g, cfg)
+
+
+def test_mincut_iterative_handles_2000_node_chain() -> None:
+    # A 2000-node chain would overflow Python's recursion limit under recursive Dinic DFS.
+    cfg = compact_config()
+    b = OpGraphBuilder()
+    prev = b.add(Slot(Engine.LOAD, "const", (0, 1)))
+    for i in range(1, 2000):
+        if i % 2 == 0:
+            prev = b.add(Slot(Engine.LOAD, "const", (0, i)), strict_deps=(prev,))
+        else:
+            prev = b.add(Slot(Engine.ALU, "add", (1, 0, 0)), strict_deps=(prev,))
+    g = b.build()
+
+    res = two_sided_cut_bound(g, cfg, max_pivots=2, grid_den=1)
+    assert 0 < res.lower_bound <= 2000
 
 
 def test_flow_and_store_bounds() -> None:
@@ -295,11 +440,11 @@ def test_flow_and_store_bounds() -> None:
     assert store_bound(g, cfg).lower_bound == 4  # r=2, 2 stores, tail=0
 
 
-def test_scratch_bound_detects_mandatory_liveness_pressure() -> None:
-    # Tight scratch machine: scratch_size = 3 words, vlen = 1.
-    # 4 parallel loads write s[0..3], all consumed by a 2-op reduction tree.
-    # At horizon = CP = 3, all 4 loads must commit by cycle 1 and are read at cycle 1,
-    # so 4 words are simultaneously live > scratch_size=3 -> bound raises T >= 4!
+def test_scratch_bound_sound_against_scratch_constrained_oracle() -> None:
+    # Pre-allocation SSA DAG with 4 distinct virtual outputs reduced in 2 steps.
+    # Target machine has scratch_size=3 words (vlen=1): at horizon=CP=3, all 4 values are
+    # simultaneously live > 3, so scratch pressure forces T >= 4, matching the exact
+    # scratch-constrained optimum!
     cfg = MachineConfig(
         name="tiny-scratch",
         vlen=1,
@@ -314,16 +459,66 @@ def test_scratch_bound_detects_mandatory_liveness_pressure() -> None:
     )
     b = OpGraphBuilder()
     lds = [b.add(Slot(Engine.LOAD, "const", (i, i))) for i in range(4)]
-    s0 = b.add(Slot(Engine.ALU, "add", (0, 0, 1)), strict_deps=(lds[0], lds[1]))
-    s1 = b.add(Slot(Engine.ALU, "add", (2, 2, 3)), strict_deps=(lds[2], lds[3]))
-    b.add(Slot(Engine.ALU, "add", (0, 0, 2)), strict_deps=(s0, s1))
+    s0 = b.add(Slot(Engine.ALU, "add", (4, 0, 1)), strict_deps=(lds[0], lds[1]))
+    s1 = b.add(Slot(Engine.ALU, "add", (5, 2, 3)), strict_deps=(lds[2], lds[3]))
+    b.add(Slot(Engine.ALU, "add", (6, 4, 5)), strict_deps=(s0, s1))
+    g = b.build()
+
+    cp = compute_windows(g, cfg).critical_path_length
+    res = scratch_bound(g, cfg)
+    t_opt = _optimal_makespan_with_scratch_limit(g, cfg)
+
+    assert cp == 3
+    assert res.mandatory_live_at_horizon == 4
+    assert res.bound.lower_bound == 4
+    assert res.bound.lower_bound <= t_opt
+    assert t_opt == 4
+
+
+def test_scratch_bound_counts_distinct_values_even_with_shared_placeholder_addr() -> None:
+    # Two independent SSA nodes both using placeholder scratch address 0 still define 2
+    # distinct live values when both feed a common consumer without WAR edges.
+    cfg = MachineConfig(
+        name="one-word",
+        vlen=1,
+        scratch_size=1,
+        slot_limits={
+            Engine.ALU: 2,
+            Engine.VALU: 1,
+            Engine.LOAD: 2,
+            Engine.STORE: 1,
+            Engine.FLOW: 1,
+        },
+    )
+    b = OpGraphBuilder()
+    n0 = b.add(Slot(Engine.LOAD, "const", (0, 1)))
+    n1 = b.add(Slot(Engine.LOAD, "const", (0, 2)))
+    b.add(Slot(Engine.ALU, "add", (0, 0, 0)), strict_deps=(n0, n1))
     g = b.build()
 
     res = scratch_bound(g, cfg)
-    assert res.allocated_words == 4
-    assert res.fits_allocated is False
-    assert res.mandatory_live_at_horizon == 4
+    assert res.mandatory_live_at_horizon == 2
     assert res.bound.lower_bound > compute_windows(g, cfg).critical_path_length
+
+
+def test_scratch_bound_post_allocation_reports_footprint_without_false_bound() -> None:
+    # Concrete-address graph with WAR/WAW reuse fitting inside scratch_size=3:
+    # every valid schedule fits in 3 words, so lower_bound == 0 and fits_allocated is True.
+    cfg = MachineConfig(name="post-alloc", vlen=1, scratch_size=3)
+    slots = [
+        Slot(Engine.LOAD, "const", (0, 1)),
+        Slot(Engine.LOAD, "const", (1, 2)),
+        Slot(Engine.ALU, "add", (2, 0, 1)),
+        Slot(Engine.LOAD, "const", (0, 3)),
+        Slot(Engine.ALU, "add", (1, 2, 0)),
+    ]
+    g = OpGraph.from_slots(slots, cfg, allow_read_old=True)
+    res = scratch_bound(g, cfg)
+
+    assert res.fits_allocated is True
+    assert res.allocated_words == 3
+    assert res.mandatory_live_at_horizon <= cfg.scratch_size
+    assert res.bound.lower_bound == 0
 
 
 def test_empty_graph_bounds_and_pipelined_config_smoke() -> None:

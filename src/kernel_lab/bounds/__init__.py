@@ -48,10 +48,16 @@ def compute_all_bounds(
     config: MachineConfig,
     *,
     include_mincut: bool = True,
-    respect_flexibility: bool = True,
+    respect_flexibility: bool = False,
     max_cut_pivots: int = 48,
+    cut_grid_den: int = 4,
 ) -> BoundsReport:
-    """Compute the full lower-bound suite (CP, VE, loads, stores, flow, scratch, min-cut)."""
+    """Compute the full lower-bound suite (CP, VE, loads, stores, flow, scratch, min-cut).
+
+    When ``respect_flexibility=True``, ``ve_bound`` requires
+    ``config.latency(Engine.ALU) >= config.latency(Engine.VALU)`` so scalarization cannot
+    shorten release/tail windows.
+    """
     windows = compute_windows(graph, config)
     cp_result = BoundResult(
         name="critical_path",
@@ -67,7 +73,15 @@ def compute_all_bounds(
     st_res = store_bound(graph, config, windows=windows)
     fl_res = flow_bound(graph, config, windows=windows)
     mc_res = (
-        two_sided_cut_bound(graph, config, max_pivots=max_cut_pivots) if include_mincut else None
+        two_sided_cut_bound(
+            graph,
+            config,
+            windows=windows,
+            max_pivots=max_cut_pivots,
+            grid_den=cut_grid_den,
+        )
+        if include_mincut
+        else None
     )
 
     pre_scratch_max = max(
