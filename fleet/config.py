@@ -56,6 +56,20 @@ class FleetConfig:
         return {h.name: h for h in self.hosts}
 
 
+def _parse_int(val: str, *, lineno: int, field_name: str) -> int:
+    try:
+        return int(val)
+    except ValueError as exc:
+        raise ValueError(f"line {lineno}: invalid integer for {field_name}: {val!r}") from exc
+
+
+def _parse_float(val: str, *, lineno: int, field_name: str) -> float:
+    try:
+        return float(val)
+    except ValueError as exc:
+        raise ValueError(f"line {lineno}: invalid float for {field_name}: {val!r}") from exc
+
+
 def parse_hosts_conf(
     text: str,
     *,
@@ -79,9 +93,9 @@ def parse_hosts_conf(
         if len(tokens) == 1 and "=" in tokens[0]:
             key, val = tokens[0].split("=", 1)
             if key == "idle_noise":
-                idle_noise = float(val)
+                idle_noise = _parse_float(val, lineno=lineno, field_name="idle_noise")
             elif key == "backfill_max_s":
-                backfill_max_s = float(val)
+                backfill_max_s = _parse_float(val, lineno=lineno, field_name="backfill_max_s")
             else:
                 raise ValueError(f"line {lineno}: unknown global setting {key!r}")
             continue
@@ -89,7 +103,7 @@ def parse_hosts_conf(
             raise ValueError(f"line {lineno}: expected '<host> <slots> [options]'")
 
         name = tokens[0]
-        slots = int(tokens[1])
+        slots = _parse_int(tokens[1], lineno=lineno, field_name="slots")
         max_temp_c: int | None = None
         local_fallback = False
         fallback_after_s = 600
@@ -99,10 +113,10 @@ def parse_hosts_conf(
                 raise ValueError(f"line {lineno}: malformed option {opt!r}")
             key, val = opt.split("=", 1)
             if key == "maxtemp":
-                max_temp_c = int(val)
+                max_temp_c = _parse_int(val, lineno=lineno, field_name="maxtemp")
             elif key == "fallback":
                 local_fallback = True
-                fallback_after_s = int(val)
+                fallback_after_s = _parse_int(val, lineno=lineno, field_name="fallback")
             else:
                 raise ValueError(f"line {lineno}: unknown host option {key!r}")
 
