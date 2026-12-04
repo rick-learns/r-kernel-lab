@@ -19,22 +19,26 @@ dev = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/kernel_lab"]
+packages = ["src/kernel_lab", "fleet"]
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-src = ["src", "tests", "scripts"]
+src = ["src", "fleet", "tests", "scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 
+[tool.ruff.lint.isort]
+known-first-party = ["kernel_lab", "fleet"]
+
 [tool.mypy]
 python_version = "3.11"
-mypy_path = "src"
+mypy_path = ["src", "."]
 strict = true
 warn_unused_configs = true
 
 [tool.pytest.ini_options]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
 addopts = "-q"
