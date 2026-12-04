@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -294,3 +295,65 @@ def test_file_queue_store_atomic_claim_and_status_effective_priority(tmp_path: P
     with store.lock():
         store.finish("t2")
     assert store.tracked_by_host() == {}
+
+
+def test_dispatch_ready_preserves_untracked_load_within_round() -> None:
+    # Regression: 8-slot host with load_1m=5.0, tracked_slots=0, idle_noise=1.5 has 4
+    # untracked load slots -> 4 free slots. One dispatch_ready call must admit at most one
+    # 4-thread job, never two.
+    cfg = parse_hosts_conf("idle_noise=1.5\nworker-alpha 8 maxtemp=85\n")
+    states = {
+        "worker-alpha": HostState("worker-alpha", True, load_1m=5.0, temp_c=60, tracked_slots=0),
+    }
+    assert free_slots(cfg.hosts[0], states["worker-alpha"], idle_noise=cfg.idle_noise) == 4
+
+    j1 = JobTicket("j1", "lane", threads=4, priority=Priority.NORMAL, submitted_at=0.0)
+    j2 = JobTicket("j2", "lane", threads=4, priority=Priority.NORMAL, submitted_at=1.0)
+    decisions = dispatch_ready([j1, j2], cfg, states, now=10.0)
+    assert [(d.ticket.ticket_id, d.host) for d in decisions] == [("j1", "worker-alpha")]
+
+    # Splitting the 4 free slots across smaller jobs stops once all 4 are used.
+    s1 = JobTicket("s1", "lane", threads=1, priority=Priority.NORMAL, submitted_at=0.0)
+    s2 = JobTicket("s2", "lane", threads=3, priority=Priority.NORMAL, submitted_at=1.0)
+    s3 = JobTicket("s3", "lane", threads=1, priority=Priority.NORMAL, submitted_at=2.0)
+    decisions_small = dispatch_ready([s1, s2, s3], cfg, states, now=10.0)
+    assert [(d.ticket.ticket_id, d.host) for d in decisions_small] == [
+        ("s1", "worker-alpha"),
+        ("s2", "worker-alpha"),
+    ]
+
+
+def test_dispatch_ready_fuzz_never_over_admits_initial_free_slots() -> None:
+    rng = random.Random(1234)
+    cfg = _sample_config()
+    for trial in range(200):
+        states = {
+            h.name: HostState(
+                name=h.name,
+                reachable=rng.random() > 0.1,
+                load_1m=round(rng.uniform(0.0, h.slots + 2.0), 2),
+                temp_c=None if rng.random() < 0.1 else rng.randint(45, 90),
+                tracked_slots=rng.randint(0, h.slots),
+            )
+            for h in cfg.hosts
+        }
+        initial_free = {
+            h.name: max(0, free_slots(h, states[h.name], idle_noise=cfg.idle_noise))
+            for h in cfg.hosts
+        }
+        tickets = [
+            JobTicket(
+                ticket_id=f"t{trial}-{i}",
+                label=rng.choice(["lane", "urgent-lane"]),
+                threads=rng.randint(1, 6),
+                priority=rng.choice([Priority.HIGH, Priority.NORMAL, Priority.LOW]),
+                submitted_at=rng.uniform(0.0, 2000.0),
+            )
+            for i in range(rng.randint(1, 8))
+        ]
+        decisions = dispatch_ready(tickets, cfg, states, now=2100.0)
+        admitted_by_host: dict[str, int] = {}
+        for d in decisions:
+            admitted_by_host[d.host] = admitted_by_host.get(d.host, 0) + d.ticket.threads
+        for host_name, used in admitted_by_host.items():
+            assert used <= initial_free[host_name]

@@ -163,6 +163,7 @@ def select_host(
     is_head: bool,
     head_wait_s: float,
     blocked_hosts: frozenset[str] | None = None,
+    reserved_slots: Mapping[str, int] | None = None,
 ) -> str | None:
     """Select the best eligible host for ``ticket``, or ``None`` if it must wait.
 
@@ -172,8 +173,9 @@ def select_host(
       ``blocked_hosts`` (the hosts the waiting head could actually use). Once the head has
       waited at least ``backfill_max_s``, hosts in ``blocked_hosts`` (or all hosts if
       ``blocked_hosts is None``) enforce strict FIFO so wide jobs cannot starve.
-    - Placement: among eligible hosts with ``free_slots >= ticket.threads``, pick the host
-      with the most free slots (preferring primary hosts over local-fallback hosts).
+    - Placement: among eligible hosts with ``free_slots - reserved >= ticket.threads``, pick
+      the host with the most remaining free slots (preferring primary hosts over local-fallback
+      hosts).
     - Local fallback: a ``local_fallback=True`` host is never used for backfill and is
       admitted for the queue head only after ``(now - ticket.submitted_at) >= fallback_after_s``
       and only while below its thermal gate.
@@ -197,6 +199,8 @@ def select_host(
         if st is None:
             continue
         avail = free_slots(host, st, idle_noise=config.idle_noise)
+        if avail >= 0 and reserved_slots is not None:
+            avail -= reserved_slots.get(host.name, 0)
         if avail >= ticket.threads and avail > best_primary_free:
             best_primary = host.name
             best_primary_free = avail
@@ -222,6 +226,8 @@ def select_host(
         if st is None:
             continue
         avail = free_slots(host, st, idle_noise=config.idle_noise)
+        if avail >= 0 and reserved_slots is not None:
+            avail -= reserved_slots.get(host.name, 0)
         if avail >= ticket.threads and avail > best_fallback_free:
             best_fallback = host.name
             best_fallback_free = avail
@@ -240,12 +246,13 @@ def dispatch_ready(
 
     Tickets that can never satisfy any host in ``config`` (e.g. ``threads`` above every host's
     slot count or unknown ``forced_host``) are skipped so an impossible head ticket cannot
-    deadlock the queue.
+    deadlock the queue. In-round reservations are tracked separately from the telemetry
+    snapshot so external/untracked load is preserved across all admissions in the round.
     """
     remaining = [
         t for t in sort_queue(tickets, config.high_labels) if eligible_host_names(t, config)
     ]
-    live_states: dict[str, HostState] = dict(states)
+    reserved_slots: dict[str, int] = {}
     decisions: list[DispatchDecision] = []
 
     while remaining:
@@ -259,11 +266,12 @@ def dispatch_ready(
             host = select_host(
                 ticket,
                 config,
-                live_states,
+                states,
                 now=now,
                 is_head=(idx == 0),
                 head_wait_s=head_wait_s,
                 blocked_hosts=head_hosts,
+                reserved_slots=reserved_slots,
             )
             if host is not None:
                 dispatched_idx = idx
@@ -281,13 +289,6 @@ def dispatch_ready(
                 was_backfill=(dispatched_idx > 0),
             )
         )
-        prev = live_states[chosen_host]
-        live_states[chosen_host] = HostState(
-            name=prev.name,
-            reachable=prev.reachable,
-            load_1m=prev.load_1m,
-            temp_c=prev.temp_c,
-            tracked_slots=prev.tracked_slots + ticket.threads,
-        )
+        reserved_slots[chosen_host] = reserved_slots.get(chosen_host, 0) + ticket.threads
 
     return decisions
