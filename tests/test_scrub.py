@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from types import ModuleType
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -24,9 +26,10 @@ scrub_check = _load_scrub_module()
 
 
 def test_repository_and_git_log_pass_scrub_check() -> None:
-    assert scrub_check.scan_repository(REPO_ROOT) == []
+    denylist, _ = scrub_check.load_denylist(REPO_ROOT)
+    assert scrub_check.scan_repository(REPO_ROOT, denylist=denylist) == []
     if (REPO_ROOT / ".git").exists():
-        assert scrub_check.scan_git_log(REPO_ROOT) == []
+        assert scrub_check.scan_git_log(REPO_ROOT, denylist=denylist) == []
 
 
 def test_detects_home_paths() -> None:
@@ -56,26 +59,49 @@ def test_detects_thread_links() -> None:
     assert [v.rule for v in violations] == ["thread-link"]
 
 
-def test_detects_normalized_tokens_and_digit_separated_constants() -> None:
-    tok_digest = scrub_check.digest("tok", "secret-host-99")
-    int_digest = scrub_check.digest("int", str(0xCAFEBABE))
+def test_parse_denylist_matches_normalized_tokens_ints_and_substrings() -> None:
+    denylist = scrub_check.parse_denylist(
+        "# comment line\n\nsecret-host-99\n0xCAFEBABE\ninternal phrase!\n"
+    )
     sample = (
         "a = 'SECRET-HOST-99'\n"
         "b = 'secret_host_99'\n"
         "c = 'SecretHost99'\n"
         "val_hex = 0xCAFE_BABE\n"
         "val_dec = 3_405_691_582\n"
+        "note = 'contains INTERNAL PHRASE! here'\n"
     )
-    violations = scrub_check.scan_text(
-        sample,
-        "synthetic.py",
-        blocked_tokens=frozenset({tok_digest}),
-        blocked_ints=frozenset({int_digest}),
-    )
+    violations = scrub_check.scan_text(sample, "synthetic.py", denylist=denylist)
     assert [(v.line, v.rule) for v in violations] == [
         (1, "blocked-token"),
         (2, "blocked-token"),
         (3, "blocked-token"),
         (4, "blocked-constant"),
         (5, "blocked-constant"),
+        (6, "blocked-pattern"),
     ]
+
+
+def test_require_denylist_fails_closed_when_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "clean.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.delenv("SCRUB_DENYLIST", raising=False)
+    assert scrub_check.main(["--require-denylist", str(tmp_path)]) == 2
+
+
+def test_require_denylist_loads_env_and_local_file_and_skips_local_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "clean.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setenv("SCRUB_DENYLIST", "forbidden-token\n")
+    assert scrub_check.main(["--require-denylist", str(tmp_path)]) == 0
+
+    (tmp_path / "leak.py").write_text("y = 'forbidden_token'\n", encoding="utf-8")
+    assert scrub_check.main(["--require-denylist", str(tmp_path)]) == 1
+    (tmp_path / "leak.py").unlink()
+
+    monkeypatch.delenv("SCRUB_DENYLIST", raising=False)
+    (tmp_path / ".scrub-denylist").write_text("forbidden-token\n", encoding="utf-8")
+    # Local .scrub-denylist itself must be skipped when scanning the tree.
+    assert scrub_check.main(["--require-denylist", str(tmp_path)]) == 0
