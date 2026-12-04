@@ -20,6 +20,7 @@ from kernel_lab.verify.scoring import (
     CycleDistribution,
     ScoreSummary,
     compute_distribution,
+    failed_summary,
     score_results,
 )
 
@@ -35,6 +36,7 @@ __all__ = [
     "WorkloadSpec",
     "compute_distribution",
     "config_digest",
+    "failed_summary",
     "fresh_seed",
     "generate_suite",
     "parse_forced_cases",

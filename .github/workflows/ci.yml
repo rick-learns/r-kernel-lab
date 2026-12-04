@@ -22,10 +22,6 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
-      - name: Scrub hygiene check
-        env:
-          SCRUB_DENYLIST: ${{ secrets.SCRUB_DENYLIST }}
-        run: python scripts/scrub_check.py --git-log --require-denylist
       - name: Ruff lint
         run: ruff check .
       - name: Ruff format check
@@ -34,3 +30,8 @@ jobs:
         run: mypy src fleet tests scripts
       - name: Pytest
         run: pytest
+      - name: Scrub hygiene check
+        if: ${{ !cancelled() }}
+        env:
+          SCRUB_DENYLIST: ${{ secrets.SCRUB_DENYLIST }}
+        run: python scripts/scrub_check.py --git-log --require-denylist

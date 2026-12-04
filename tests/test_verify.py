@@ -22,6 +22,7 @@ from kernel_lab.verify import (
     TestCase,
     compute_distribution,
     config_digest,
+    failed_summary,
     generate_suite,
     parse_forced_cases,
     program_digest,
@@ -304,3 +305,26 @@ def test_score_results_rejects_static_cycle_mismatch() -> None:
     assert summary.accepted is False
     assert summary.failure_reason is not None
     assert "static cycles" in summary.failure_reason
+
+
+def test_failed_summary_and_report_static_audit_field() -> None:
+    cfg = compact_config()
+    prog = _make_vec_add_program()
+    validated = validate_program(prog, cfg)
+    summary = failed_summary(validated.facts, total_cases=3, reason="synthetic failure")
+    assert summary.accepted is False
+    assert summary.score is None
+    assert summary.total_cases == 3
+    assert summary.failed_cases == 3
+    assert summary.failure_reason == "synthetic failure"
+
+    case = generate_suite(VectorAddWorkload(), num_random=1, include_edges=False)[0]
+    report = verify_program(
+        prog,
+        cfg,
+        [case],
+        isolated=False,
+        audit_policy=AuditPolicy(allow_unwritten_scratch=False),
+    )
+    assert report.static_audit is not None
+    assert report.static_audit.ok is True

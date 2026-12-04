@@ -10,7 +10,11 @@ are loaded from (in order):
 Use ``--require-denylist`` (enabled in CI) to fail closed when no private denylist
 entries are provided.
 
-Note: ``--git-log`` scans commit messages across git history, not historical diffs.
+Note:
+- ``--git-log`` scans commit messages across git history, not historical diffs.
+- Bare hex constants without a ``0x`` prefix (e.g. 8 hex digits in a string or comment) are
+  not matched by ``INT_LITERAL_RE``; to block bare hex forms, also add each constant as a
+  plain token line in the runtime denylist secret.
 
 Usage:
     python scripts/scrub_check.py [--git-log] [--require-denylist] [root_dir]

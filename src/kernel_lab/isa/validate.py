@@ -39,7 +39,10 @@ class ProgramFacts:
 
 @dataclass(frozen=True)
 class ValidatedProgram:
-    """Typed witness that a Program passed static validation against a MachineConfig."""
+    """Typed witness that a Program passed static validation against a MachineConfig.
+
+    Construct only via :func:`validate_program`.
+    """
 
     program: Program
     config: MachineConfig

@@ -85,6 +85,36 @@ def compute_distribution(cycles: Sequence[int]) -> CycleDistribution:
     )
 
 
+def failed_summary(
+    facts: ProgramFacts,
+    total_cases: int,
+    reason: str,
+    *,
+    passed_cases: int = 0,
+    failed_cases: int | None = None,
+    random_distribution: CycleDistribution | None = None,
+    edge_cycles: dict[str, int] | None = None,
+    forced_cycles: dict[str, int] | None = None,
+) -> ScoreSummary:
+    """Build a failed ScoreSummary with consistent mode and fields."""
+    mode = "fixed" if facts.jump_free else "worst-case-observed"
+    n_failed = total_cases - passed_cases if failed_cases is None else failed_cases
+    return ScoreSummary(
+        verdict="failed",
+        jump_free=facts.jump_free,
+        score=None,
+        score_mode=mode,
+        total_cases=total_cases,
+        passed_cases=passed_cases,
+        failed_cases=n_failed,
+        random_distribution=random_distribution,
+        edge_cycles={} if edge_cycles is None else edge_cycles,
+        forced_cycles={} if forced_cycles is None else forced_cycles,
+        facts=facts,
+        failure_reason=reason,
+    )
+
+
 def score_results(
     results: Sequence[CaseResult],
     facts: ProgramFacts,
@@ -123,19 +153,15 @@ def score_results(
     mode = "fixed" if facts.jump_free else "worst-case-observed"
 
     def _fail(reason: str) -> ScoreSummary:
-        return ScoreSummary(
-            verdict="failed",
-            jump_free=facts.jump_free,
-            score=None,
-            score_mode=mode,
-            total_cases=total,
+        return failed_summary(
+            facts,
+            total,
+            reason,
             passed_cases=passed_count,
             failed_cases=failed_count,
             random_distribution=random_dist,
             edge_cycles=edge_cycles,
             forced_cycles=forced_cycles,
-            facts=facts,
-            failure_reason=reason,
         )
 
     if errors:

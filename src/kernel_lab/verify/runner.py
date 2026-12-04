@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from kernel_lab.audit import AuditPolicy, audit_static_validated
+from kernel_lab.audit import AuditPolicy, StaticAuditReport, audit_static_validated
 from kernel_lab.isa import MachineConfig, Program, ValidatedProgram, validate_program
 from kernel_lab.verify.cases import CaseKind, TestCase
 from kernel_lab.verify.codec import (
@@ -22,7 +22,7 @@ from kernel_lab.verify.codec import (
     evaluate_case,
     program_digest,
 )
-from kernel_lab.verify.scoring import CaseResult, ScoreSummary, score_results
+from kernel_lab.verify.scoring import CaseResult, ScoreSummary, failed_summary, score_results
 
 
 class VerificationError(RuntimeError):
@@ -38,6 +38,7 @@ class VerificationReport:
     program_sha256: str
     config_sha256: str
     isolated: bool
+    static_audit: StaticAuditReport | None = None
 
 
 def _parse_case_result(raw: dict[str, Any]) -> CaseResult:
@@ -201,30 +202,22 @@ def verify_program(
     p_digest = program_digest(program)
     c_digest = config_digest(config)
 
+    static_report: StaticAuditReport | None = None
     if audit_policy is not None:
         static_report = audit_static_validated(validated, policy=audit_policy)
         if not static_report.ok:
-            mode = "fixed" if facts.jump_free else "worst-case-observed"
-            failed_summary = ScoreSummary(
-                verdict="failed",
-                jump_free=facts.jump_free,
-                score=None,
-                score_mode=mode,
-                total_cases=len(cases),
-                passed_cases=0,
-                failed_cases=len(cases),
-                random_distribution=None,
-                edge_cycles={},
-                forced_cycles={},
-                facts=facts,
-                failure_reason=f"static audit failed: {'; '.join(static_report.issues)}",
+            summary = failed_summary(
+                facts,
+                len(cases),
+                f"static audit failed: {'; '.join(static_report.issues)}",
             )
             return VerificationReport(
-                summary=failed_summary,
+                summary=summary,
                 case_results=(),
                 program_sha256=p_digest,
                 config_sha256=c_digest,
                 isolated=isolated,
+                static_audit=static_report,
             )
 
     runner = SealedRunner(
@@ -242,4 +235,5 @@ def verify_program(
         program_sha256=p_digest,
         config_sha256=c_digest,
         isolated=isolated,
+        static_audit=static_report,
     )
