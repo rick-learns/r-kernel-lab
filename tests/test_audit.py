@@ -1,0 +1,182 @@
+"""Unit tests for static and runtime hazard, read-old, and scratch audits."""
+
+from __future__ import annotations
+
+import pytest
+
+from kernel_lab.audit import (
+    AuditFailure,
+    AuditPolicy,
+    RuntimeAuditor,
+    audit_execution,
+    audit_static,
+)
+from kernel_lab.isa import (
+    Bundle,
+    Engine,
+    MachineConfig,
+    Program,
+    Slot,
+    ValidationError,
+    default_config,
+    pipelined_config,
+    run_program,
+)
+
+
+def _bundle(*slots: Slot) -> Bundle:
+    return Bundle.from_slots(slots)
+
+
+def test_static_audit_clean_and_utilization() -> None:
+    cfg = default_config()
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (0, 3)), Slot(Engine.LOAD, "const", (1, 4))),
+            _bundle(Slot(Engine.ALU, "add", (2, 0, 1)), Slot(Engine.FLOW, "halt")),
+        )
+    )
+    report = audit_static(prog, cfg, AuditPolicy(allow_unwritten_scratch=False))
+    assert report.ok is True
+    assert report.unwritten_reads == frozenset()
+    assert report.same_bundle_read_old == ()
+    assert report.jump_pcs == ()
+    assert report.idle_slots[Engine.LOAD] == 2 * cfg.limit(Engine.LOAD) - 2
+    assert report.ve_utilization > 0.0
+
+
+def test_static_audit_unwritten_reads_and_pipelined_latency() -> None:
+    cfg = pipelined_config()  # LOAD latency = 2
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (1, 10))),  # ready at pc=2
+            _bundle(Slot(Engine.ALU, "add", (2, 1, 0))),  # reads s[1] early & unwritten s[0]
+            _bundle(Slot(Engine.FLOW, "halt")),
+        )
+    )
+    permissive = audit_static(prog, cfg)
+    assert permissive.ok is True
+    assert permissive.unwritten_reads == frozenset({0, 1})
+
+    strict = audit_static(prog, cfg, AuditPolicy(allow_unwritten_scratch=False))
+    assert strict.ok is False
+    assert any("unwritten" in msg for msg in strict.issues)
+
+
+def test_static_audit_read_old_jump_policy_and_double_write() -> None:
+    cfg = default_config()
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (0, 5))),
+            _bundle(Slot(Engine.ALU, "add", (0, 0, 0))),  # same-bundle scratch read-old
+            _bundle(Slot(Engine.FLOW, "cond_jump", (0, 3))),
+            _bundle(Slot(Engine.FLOW, "halt")),
+        )
+    )
+    report = audit_static(
+        prog,
+        cfg,
+        AuditPolicy(allow_read_old=False, require_jump_free=True),
+    )
+    assert report.ok is False
+    assert report.jump_pcs == (2,)
+    assert report.same_bundle_read_old == ((1, frozenset({0})),)
+    assert len(report.issues) == 2
+
+    bad = Program(
+        bundles=(
+            _bundle(
+                Slot(Engine.LOAD, "const", (0, 1)),
+                Slot(Engine.LOAD, "const", (0, 2)),
+            ),
+        )
+    )
+    with pytest.raises(ValidationError, match="written twice"):
+        audit_static(bad, cfg)
+
+
+def test_runtime_audit_memory_double_write_fail_fast() -> None:
+    cfg = default_config()  # store limit = 2
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (0, 1)), Slot(Engine.LOAD, "const", (1, 9))),
+            _bundle(
+                Slot(Engine.STORE, "store", (0, 1)),
+                Slot(Engine.STORE, "store", (0, 1)),  # same memory address 1 twice
+            ),
+        )
+    )
+    with pytest.raises(AuditFailure, match="mem-double-write"):
+        audit_execution(prog, cfg, [0, 0], fail_fast=True)
+
+    auditor = RuntimeAuditor(fail_fast=False)
+    with pytest.raises(RuntimeError):
+        run_program(cfg, prog, [0, 0], observer=auditor)
+    report = auditor.report()
+    assert report.ok is False
+    assert report.mem_double_writes == 1
+    assert report.violations[0].addresses == (1,)
+
+
+def test_runtime_audit_read_old_toggle() -> None:
+    cfg = default_config()
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (0, 1)), Slot(Engine.LOAD, "const", (1, 42))),
+            _bundle(
+                Slot(Engine.ALU, "add", (1, 1, 0)),  # scratch read-old on s[1]
+                Slot(Engine.LOAD, "load", (2, 0)),  # mem read-old on mem[1]
+                Slot(Engine.STORE, "store", (0, 1)),  # writes mem[1]
+            ),
+            _bundle(Slot(Engine.FLOW, "halt")),
+        )
+    )
+    res, allowed_report = audit_execution(
+        prog,
+        cfg,
+        [0, 99],
+        policy=AuditPolicy(allow_read_old=True),
+    )
+    assert res.scratch[2] == 99
+    assert res.memory[1] == 42
+    assert allowed_report.ok is True
+    assert allowed_report.mem_read_old_events == 1
+    assert allowed_report.scratch_read_old_events == 1
+
+    _, strict_report = audit_execution(
+        prog,
+        cfg,
+        [0, 99],
+        policy=AuditPolicy(allow_read_old=False),
+    )
+    assert strict_report.ok is False
+    kinds = {v.kind for v in strict_report.violations}
+    assert kinds == {"mem-read-old", "scratch-read-old"}
+
+
+def test_runtime_audit_write_only_region_violation() -> None:
+    cfg = MachineConfig()
+    # mem[2] is designated write-only (sink): writing is fine, reading afterwards is fatal.
+    prog = Program(
+        bundles=(
+            _bundle(Slot(Engine.LOAD, "const", (0, 2)), Slot(Engine.LOAD, "const", (1, 7))),
+            _bundle(Slot(Engine.LOAD, "load", (3, 0))),  # read before write: permitted
+            _bundle(Slot(Engine.STORE, "store", (0, 1))),  # activates sink word 2
+            _bundle(Slot(Engine.LOAD, "load", (4, 0))),  # illegal read of written sink word
+            _bundle(Slot(Engine.FLOW, "halt")),
+        )
+    )
+    _, report = audit_execution(prog, cfg, [0, 0, 5], write_only_ranges=[range(2, 3)])
+    assert report.ok is False
+    assert report.write_only_reads == 1
+    assert report.violations[0].kind == "write-only-read"
+    assert report.violations[0].addresses == (2,)
+
+    with pytest.raises(AuditFailure, match="write-only-read"):
+        audit_execution(
+            prog,
+            cfg,
+            [0, 0, 5],
+            write_only_ranges=[range(2, 3)],
+            fail_fast=True,
+        )
