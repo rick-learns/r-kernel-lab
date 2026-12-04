@@ -170,3 +170,71 @@ def test_list_schedule_errors_on_zero_slot_engine_or_unknown_policy() -> None:
 
     with pytest.raises(ValueError, match="unknown priority policy"):
         list_schedule(OpGraph([]), compact_config(), policy="nonexistent")
+
+
+def test_list_schedule_rejects_append_halt_when_flow_limit_is_zero() -> None:
+    cfg = MachineConfig(
+        slot_limits={
+            Engine.ALU: 4,
+            Engine.VALU: 1,
+            Engine.LOAD: 1,
+            Engine.STORE: 1,
+            Engine.FLOW: 0,
+        }
+    )
+    b = OpGraphBuilder()
+    b.add(Slot(Engine.LOAD, "const", (0, 1)))
+    g = b.build()
+
+    with pytest.raises(PackError, match="FLOW slot limit is 0"):
+        list_schedule(g, cfg, append_halt=True)
+    with pytest.raises(PackError, match="FLOW slot limit is 0"):
+        list_schedule(OpGraph([]), cfg, append_halt=True)
+
+    # Disabling append_halt succeeds cleanly.
+    res = list_schedule(g, cfg, append_halt=False)
+    assert res.total_cycles == 1
+
+
+def test_list_schedule_enforces_monotonic_commit_order_without_waw_edge() -> None:
+    # Slow LOAD (latency 3) and fast ALU (latency 1) write the same word s[0] in a hand-built
+    # graph missing a WAW edge: scheduler must keep commits strictly ordered (never invert).
+    cfg = MachineConfig(
+        name="slow-load",
+        vlen=4,
+        scratch_size=64,
+        latencies={
+            Engine.ALU: 1,
+            Engine.VALU: 1,
+            Engine.LOAD: 3,
+            Engine.STORE: 1,
+            Engine.FLOW: 1,
+        },
+    )
+    b = OpGraphBuilder()
+    b.add(Slot(Engine.LOAD, "const", (0, 10)))  # priority higher via tail/index
+    b.add(Slot(Engine.ALU, "add", (0, 1, 1)))  # no WAW edge; fast latency 1
+    g = b.build()
+
+    res = list_schedule(g, cfg, policy="fifo")
+    c_load, c_alu = res.node_cycles
+    assert c_load + 3 < c_alu + 1
+    # Final value in s[0] comes from the later-issued ALU write (0 + 0 = 0), not overtaken by LOAD.
+    exec_res = run_validated(res.validated, [])
+    assert exec_res.scratch[0] == 0
+
+
+def test_list_schedule_scales_to_large_dag() -> None:
+    cfg = default_config()
+    b = OpGraphBuilder()
+    # 500 independent + weakly-chained ops exercising heap-based scheduling.
+    c0 = b.add(Slot(Engine.LOAD, "const", (0, 1)))
+    for i in range(1, 500):
+        reg = 1 + (i % 60)
+        b.add(Slot(Engine.ALU, "add", (reg, 0, 0)), strict_deps=(c0,))
+    g = b.build()
+
+    res = list_schedule(g, cfg)
+    bounds = compute_all_bounds(g, cfg, include_mincut=False)
+    assert res.total_cycles >= bounds.overall_bound
+    assert run_validated(res.validated, []).cycles == res.total_cycles

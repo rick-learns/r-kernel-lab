@@ -34,11 +34,10 @@ def min_slack_policy(
     _config: MachineConfig,
     windows: ScheduleWindows,
 ) -> list[PriorityKey]:
-    """Schedule tightest critical-path slack first (equivalent to maximizing release + tail)."""
-    cp = windows.critical_path_length
+    """Schedule tightest critical-path slack first (maximizing release + tail)."""
     return [
         (
-            -(cp - 1 - windows.tail[i] - windows.release[i]),
+            windows.release[i] + windows.tail[i],
             windows.tail[i],
             len(graph.strict_children(i)),
             -i,

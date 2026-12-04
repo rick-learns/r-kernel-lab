@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -16,7 +17,7 @@ from kernel_lab.isa import (
     slot_footprint,
     validate_program,
 )
-from kernel_lab.pack.policies import BUILTIN_POLICIES, PriorityPolicy, resolve_policy
+from kernel_lab.pack.policies import BUILTIN_POLICIES, PriorityKey, PriorityPolicy, resolve_policy
 
 
 class PackError(RuntimeError):
@@ -42,6 +43,11 @@ def _scalarize_valu_slot(slot: Slot, vlen: int) -> tuple[Slot, ...]:
     return tuple(Slot(Engine.ALU, slot.op, (vdst + k, va + k, vb + k)) for k in range(vlen))
 
 
+def _negate_key(key: PriorityKey) -> tuple[int | float, ...]:
+    """Negate a numeric priority key so Python's min-heap pops highest priority first."""
+    return tuple(-x for x in key)
+
+
 def list_schedule(
     graph: OpGraph,
     config: MachineConfig,
@@ -56,13 +62,20 @@ def list_schedule(
     Guarantees:
     - Respects all strict dependencies (``t[v] >= t[u] + latency(u.engine)``) and weak
       read-before dependencies (``t[v] >= t[u]``).
-    - Respects per-engine slot limits, same-bundle scratch double-write bans, cross-bundle
-      commit-cycle write collisions under multi-cycle latency, and ``allow_read_old``.
+    - Expects graphs carrying WAW edges for repeated writes to the same scratch word (as
+      built by :meth:`OpGraph.from_slots`), and additionally enforces strictly increasing
+      commit cycles per scratch word so a later fast write can never collide with or
+      overtake an earlier slow write.
+    - Respects per-engine slot limits, same-bundle scratch double-write bans, and
+      ``allow_read_old``.
     - Optionally scalarizes ``flexible=True`` elementwise VALU ops onto ``vlen`` ALU slots
-      when VALU is saturated and ``latency(ALU) == latency(VALU)``.
-    - Always validates the emitted ``Program`` with ``validate_program``.
+      when VALU is saturated, ``limit(ALU) >= vlen``, and ``latency(ALU) == latency(VALU)``.
+    - Always validates the emitted ``Program`` with :func:`validate_program`.
     """
     policy_name, policy_fn = resolve_policy(policy)
+    if append_halt and config.limit(Engine.FLOW) == 0:
+        raise PackError("cannot append halt: FLOW slot limit is 0")
+
     n = len(graph)
     if n == 0:
         bundles: tuple[Bundle, ...] = (
@@ -104,6 +117,7 @@ def list_schedule(
     priorities = policy_fn(graph, config, windows)
     if len(priorities) != n:
         raise ValueError(f"policy {policy_name!r} returned {len(priorities)} keys for {n} nodes")
+    neg_keys = [_negate_key(k) for k in priorities]
 
     footprints = [slot_footprint(node.slot, config) for node in graph.nodes]
     unsched_strict = [len(node.strict_deps) for node in graph.nodes]
@@ -111,108 +125,114 @@ def list_schedule(
     earliest = [0] * n
     node_cycles = [-1] * n
 
-    # Track scratch words committed at each future cycle to prevent multi-cycle commit conflicts.
-    committed_scratch_at: dict[int, set[int]] = {}
+    # Track the latest scheduled commit cycle per scratch word so writes commit in strictly
+    # increasing cycle order (preventing both same-cycle collisions and out-of-order WAW).
+    last_commit_cycle: dict[int, int] = {}
     bundles_slots: list[list[Slot]] = []
     scheduled_count = 0
     scalarized_nodes = 0
     cycle = 0
     max_cycle_budget = config.max_cycles
 
-    # Nodes whose strict + weak deps are all scheduled (waiting on earliest[u] <= cycle).
-    ready_pool: set[int] = {i for i in range(n) if unsched_strict[i] == 0 and unsched_weak[i] == 0}
+    # ready_heap holds (neg_priority, node_id) with earliest[u] <= cycle;
+    # future_heap holds (earliest[u], node_id) waiting on earliest[u] > cycle.
+    ready_heap: list[tuple[tuple[int | float, ...], int]] = []
+    future_heap: list[tuple[int, int]] = []
+    for i in range(n):
+        if unsched_strict[i] == 0 and unsched_weak[i] == 0:
+            heapq.heappush(ready_heap, (neg_keys[i], i))
 
     while scheduled_count < n:
         if cycle >= max_cycle_budget:
             raise PackError(f"scheduler exceeded max_cycles={max_cycle_budget}")
 
+        while future_heap and future_heap[0][0] <= cycle:
+            _, u_ready = heapq.heappop(future_heap)
+            heapq.heappush(ready_heap, (neg_keys[u_ready], u_ready))
+
         used_engine: dict[Engine, int] = {eng: 0 for eng in Engine}
         bundle_reads: set[int] = set()
         bundle_writes: set[int] = set()
         bundle_slots: list[Slot] = []
+        deferred: list[tuple[tuple[int | float, ...], int]] = []
 
-        # Within cycle `cycle`, keep placing the highest-priority feasible ready op.
-        # Placing a node may immediately unlock weak-dependent children in the SAME cycle.
-        while True:
-            candidates = [u for u in ready_pool if earliest[u] <= cycle]
-            if not candidates:
-                break
-            candidates.sort(key=lambda u: priorities[u], reverse=True)
+        # Pop highest-priority ready nodes once per cycle; placing a node only tightens
+        # resources for already-deferred nodes, while possibly unlocking weak children now.
+        while ready_heap:
+            neg_k, u = heapq.heappop(ready_heap)
+            node = graph[u]
+            fp = footprints[u]
+            eng = node.engine
+            lat = config.latency(eng)
+            commit_c = cycle + lat
 
-            placed_any = False
-            for u in candidates:
-                node = graph[u]
-                fp = footprints[u]
-                eng = node.engine
-                lat = config.latency(eng)
-                commit_c = cycle + lat
+            # Footprint conflict checks: same-bundle double-write, monotonic commit cycle,
+            # and optional read-old ban.
+            if any(w in bundle_writes for w in fp.writes):
+                deferred.append((neg_k, u))
+                continue
+            if fp.writes and any(commit_c <= last_commit_cycle.get(w, -1) for w in fp.writes):
+                deferred.append((neg_k, u))
+                continue
+            if not allow_read_old and (
+                any(w in bundle_reads for w in fp.writes)
+                or any(r in bundle_writes for r in fp.reads)
+            ):
+                deferred.append((neg_k, u))
+                continue
 
-                # Footprint conflict checks: same-bundle double-write, commit-cycle collision,
-                # and optional read-old ban.
-                if any(w in bundle_writes for w in fp.writes):
-                    continue
-                if fp.writes:
-                    existing_commits = committed_scratch_at.get(commit_c)
-                    if existing_commits and any(w in existing_commits for w in fp.writes):
-                        continue
-                if not allow_read_old:
-                    if any(w in bundle_reads for w in fp.writes):
-                        continue
-                    if any(r in bundle_writes for r in fp.reads):
-                        continue
+            # Engine slot check (with optional scalarization fallback for flexible VALU).
+            emit_slots: tuple[Slot, ...] | None = None
+            emit_eng = eng
+            emit_count = 1
+            if used_engine[eng] + 1 <= config.limit(eng):
+                emit_slots = (node.slot,)
+            elif (
+                can_scalarize_globally
+                and eng is Engine.VALU
+                and node.flexible
+                and is_elementwise_valu(node.slot)
+                and used_engine[Engine.ALU] + config.vlen <= config.limit(Engine.ALU)
+            ):
+                emit_slots = _scalarize_valu_slot(node.slot, config.vlen)
+                emit_eng = Engine.ALU
+                emit_count = config.vlen
+                scalarized_nodes += 1
 
-                # Engine slot check (with optional scalarization fallback for flexible VALU).
-                emit_slots: tuple[Slot, ...] | None = None
-                emit_eng = eng
-                emit_count = 1
-                if used_engine[eng] + 1 <= config.limit(eng):
-                    emit_slots = (node.slot,)
-                elif (
-                    can_scalarize_globally
-                    and eng is Engine.VALU
-                    and node.flexible
-                    and is_elementwise_valu(node.slot)
-                    and used_engine[Engine.ALU] + config.vlen <= config.limit(Engine.ALU)
-                ):
-                    emit_slots = _scalarize_valu_slot(node.slot, config.vlen)
-                    emit_eng = Engine.ALU
-                    emit_count = config.vlen
-                    scalarized_nodes += 1
+            if emit_slots is None:
+                deferred.append((neg_k, u))
+                continue
 
-                if emit_slots is None:
-                    continue
+            # Commit placement of node u at `cycle`.
+            node_cycles[u] = cycle
+            scheduled_count += 1
+            used_engine[emit_eng] += emit_count
+            bundle_slots.extend(emit_slots)
+            bundle_reads.update(fp.reads)
+            bundle_writes.update(fp.writes)
+            for w in fp.writes:
+                last_commit_cycle[w] = commit_c
 
-                # Commit placement of node u at `cycle`.
-                ready_pool.remove(u)
-                node_cycles[u] = cycle
-                scheduled_count += 1
-                used_engine[emit_eng] += emit_count
-                bundle_slots.extend(emit_slots)
-                bundle_reads.update(fp.reads)
-                bundle_writes.update(fp.writes)
-                if fp.writes:
-                    committed_scratch_at.setdefault(commit_c, set()).update(fp.writes)
+            for v in graph.strict_children(u):
+                unsched_strict[v] -= 1
+                dep_ready = cycle + lat
+                if dep_ready > earliest[v]:
+                    earliest[v] = dep_ready
+                if unsched_strict[v] == 0 and unsched_weak[v] == 0:
+                    heapq.heappush(future_heap, (earliest[v], v))
 
-                for v in graph.strict_children(u):
-                    unsched_strict[v] -= 1
-                    dep_ready = cycle + lat
-                    if dep_ready > earliest[v]:
-                        earliest[v] = dep_ready
-                    if unsched_strict[v] == 0 and unsched_weak[v] == 0:
-                        ready_pool.add(v)
+            for v in graph.weak_children(u):
+                unsched_weak[v] -= 1
+                if cycle > earliest[v]:
+                    earliest[v] = cycle
+                if unsched_strict[v] == 0 and unsched_weak[v] == 0:
+                    if earliest[v] <= cycle:
+                        heapq.heappush(ready_heap, (neg_keys[v], v))
+                    else:
+                        heapq.heappush(future_heap, (earliest[v], v))
 
-                for v in graph.weak_children(u):
-                    unsched_weak[v] -= 1
-                    if cycle > earliest[v]:
-                        earliest[v] = cycle
-                    if unsched_strict[v] == 0 and unsched_weak[v] == 0:
-                        ready_pool.add(v)
-
-                placed_any = True
-                break
-
-            if not placed_any:
-                break
+        for item in deferred:
+            heapq.heappush(ready_heap, item)
 
         bundles_slots.append(bundle_slots)
         cycle += 1
@@ -235,7 +255,8 @@ def list_schedule(
     )
     validated = validate_program(prog, config)
     static_total = validated.facts.static_cycles
-    assert static_total is not None
+    if static_total is None:
+        raise PackError("packed program unexpectedly contains control-flow jumps")
     return PackResult(
         program=prog,
         validated=validated,
@@ -278,5 +299,6 @@ def pack_best(
             best.issue_cycles,
         ):
             best = res
-    assert best is not None
+    if best is None:
+        raise PackError("no priority policy produced a schedule")
     return best
