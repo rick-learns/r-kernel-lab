@@ -8,10 +8,12 @@ from typing import Protocol
 from kernel_lab.audit import AuditPolicy, audit_static_validated
 from kernel_lab.bounds import compute_all_bounds
 from kernel_lab.graph import OpGraph
-from kernel_lab.isa import MachineConfig
+from kernel_lab.isa import Engine, MachineConfig
 from kernel_lab.pack import PriorityPolicy, pack_best
 from kernel_lab.sandbox.report import PipelineReport
 from kernel_lab.verify import WorkloadSpec, generate_suite, verify_program
+
+DEFAULT_AUDIT_POLICY = AuditPolicy(allow_unwritten_scratch=False)
 
 
 class KernelDesign(Protocol):
@@ -37,15 +39,24 @@ def run_pipeline(
     include_edges: bool = True,
     isolated: bool = True,
     workers: int = 1,
-    audit_policy: AuditPolicy | None = None,
+    audit_policy: AuditPolicy | None = DEFAULT_AUDIT_POLICY,
 ) -> PipelineReport:
-    """Run a KernelDesign end-to-end through graph, bounds, packing, audit, and verification."""
+    """Run a KernelDesign end-to-end through graph, bounds, packing, audit, and verification.
+
+    Defaults to ``DEFAULT_AUDIT_POLICY`` (rejecting reads of unwritten scratch). Pass
+    ``audit_policy=None`` explicitly to disable policy enforcement.
+    """
     graph = design.build_graph(config)
+    can_scalarize = (
+        allow_scalarize
+        and config.limit(Engine.ALU) >= config.vlen
+        and config.latency(Engine.ALU) == config.latency(Engine.VALU)
+    )
     bounds = compute_all_bounds(
         graph,
         config,
         include_mincut=include_mincut,
-        respect_flexibility=allow_scalarize,
+        respect_flexibility=can_scalarize,
     )
     pack = pack_best(
         graph,
@@ -54,7 +65,6 @@ def run_pipeline(
         allow_read_old=allow_read_old,
         allow_scalarize=allow_scalarize,
     )
-    static_audit = audit_static_validated(pack.validated, policy=audit_policy)
     cases = generate_suite(
         design.workload(config),
         num_random=num_random,
@@ -68,6 +78,12 @@ def run_pipeline(
         isolated=isolated,
         workers=workers,
         audit_policy=audit_policy,
+    )
+    # Reuse the static audit computed inside verify_program when audit_policy was set.
+    static_audit = (
+        verification.static_audit
+        if verification.static_audit is not None
+        else audit_static_validated(pack.validated, policy=None)
     )
     return PipelineReport(
         design_name=design.name,

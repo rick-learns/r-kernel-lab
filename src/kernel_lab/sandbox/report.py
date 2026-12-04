@@ -26,8 +26,24 @@ class PipelineReport:
     verification: VerificationReport
 
     @property
+    def bound_consistent(self) -> bool:
+        """True iff a verified score exists and is at least ``bounds.overall_bound``."""
+        score = self.verification.summary.score
+        return score is not None and score >= self.bounds.overall_bound
+
+    @property
+    def score_matches_pack(self) -> bool:
+        """True iff the verified cycle score matches ``pack.total_cycles``."""
+        return self.verification.summary.score == self.pack.total_cycles
+
+    @property
     def accepted(self) -> bool:
-        return self.static_audit.ok and self.verification.summary.accepted
+        return (
+            self.static_audit.ok
+            and self.verification.summary.accepted
+            and self.bound_consistent
+            and self.score_matches_pack
+        )
 
     @property
     def gap_to_bound(self) -> int:
@@ -81,6 +97,14 @@ def format_report(report: PipelineReport) -> str:
             ),
         ]
     )
+    if report.verification.summary.accepted and not report.bound_consistent:
+        lines.append(
+            f"Check:  INCONSISTENT bound ({report.bounds.overall_bound}) > verified score ({score})"
+        )
+    if report.verification.summary.accepted and not report.score_matches_pack:
+        lines.append(
+            f"Check:  INCONSISTENT packed ({report.pack.total_cycles}) != verified score ({score})"
+        )
     if report.verification.summary.failure_reason:
         lines.append(f"Reason: {report.verification.summary.failure_reason}")
     return "\n".join(lines)
@@ -92,6 +116,8 @@ def report_to_dict(report: PipelineReport) -> dict[str, Any]:
         "design_name": report.design_name,
         "config_name": report.config_name,
         "accepted": report.accepted,
+        "bound_consistent": report.bound_consistent,
+        "score_matches_pack": report.score_matches_pack,
         "node_count": report.node_count,
         "engine_counts": {eng.value: report.engine_counts[eng] for eng in Engine},
         "overall_bound": report.bounds.overall_bound,
