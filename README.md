@@ -4,6 +4,12 @@ A clean, modular toolkit for designing, bounding, packing, and verifying compute
 configurable VLIW SIMD machine model, paired with a config-driven fleet scheduling policy core
 and state store plus a structured multi-agent engineering lane method.
 
+## Result
+
+I used this bound-first method on Anthropic's original performance take-home and finished in
+the top 10 of the [community leaderboard](https://www.paradigm.xyz/puzzles/anthropic-challenge):
+864 cycles, within 0.5% of #1, in 6 submissions. The solution itself is not published here.
+
 ## Attribution & Machine Model
 
 The VLIW SIMD machine model in `kernel_lab.isa` (five execution engines — `alu`, `valu`,
