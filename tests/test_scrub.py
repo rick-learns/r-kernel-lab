@@ -53,6 +53,13 @@ def test_allows_coauthor_noreply_but_not_other_addresses_at_that_domain() -> Non
     assert [v.line for v in violations] == [2]
 
 
+def test_allows_dependabot_signoff_but_not_other_addresses_at_that_domain() -> None:
+    domain = "github" + ".com"
+    sample = f"Signed-off-by: dependabot[bot] <support@{domain}>\nother = 'someone@{domain}'\n"
+    violations = scrub_check.scan_text(sample, "git-commit:synthetic")
+    assert [v.line for v in violations] == [2]
+
+
 def test_detects_thread_links() -> None:
     sample = "ref = 'convers" + "ation://1234-5678'\n"
     violations = scrub_check.scan_text(sample, "synthetic.py")
