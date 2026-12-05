@@ -53,8 +53,8 @@ EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 ALLOWED_EMAIL_DOMAINS: frozenset[str] = frozenset(
     {"example.com", "example.org", "example.net", "example.edu"}
 )
-# Exact non-personal addresses allowed anywhere (commit co-author trailers).
-ALLOWED_EMAILS: frozenset[str] = frozenset({"noreply@anthropic.com"})
+# Exact non-personal addresses allowed anywhere (commit co-author and bot sign-off trailers).
+ALLOWED_EMAILS: frozenset[str] = frozenset({"noreply@anthropic.com", "support@github.com"})
 THREAD_LINK_RE = re.compile(
     r"(?:\.t3" + r"/scratch|convers" + r"ation://|side" + r"car://|\bmcp:[0-9a-f]{8}-[0-9a-f]{4}-)",
     re.IGNORECASE,
